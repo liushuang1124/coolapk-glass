@@ -1,0 +1,5123 @@
+import CoolapkKit
+import SwiftUI
+import UIKit
+import WebKit
+
+private struct ChoiceChip: Identifiable, Hashable {
+    let id: String
+    let title: String
+}
+
+private enum SortBarExtractor {
+    struct Result {
+        let filteredRows: [HomeFeedRow]
+        let options: [HomeSection]
+        let selectedTitle: String
+    }
+
+    static func extract(from rows: [HomeFeedRow]) -> Result {
+        var filtered: [HomeFeedRow] = []
+        filtered.reserveCapacity(rows.count)
+        var foundOptions: [HomeSection] = []
+        var foundSelectedTitle = ""
+
+        for row in rows {
+            if case let .linkBar(id, links) = row, id.hasPrefix("sortbar-") {
+                if foundOptions.isEmpty, !links.isEmpty {
+                    foundOptions = links
+                    let parts = id.split(separator: "-", maxSplits: 2, omittingEmptySubsequences: false)
+                    if parts.count == 3 {
+                        foundSelectedTitle = String(parts[2])
+                    }
+                }
+                continue
+            }
+            filtered.append(row)
+        }
+
+        return Result(filteredRows: filtered, options: foundOptions, selectedTitle: foundSelectedTitle)
+    }
+}
+
+// MARK: - Topic Detail
+
+public struct TopicDetailView: View {
+    public let tag: String
+
+    @Environment(AppState.self) private var appState
+    @State private var topic: TopicItem?
+    @State private var activeTabID = "lastupdate_desc"
+    @State private var scrolledTabID: String? = "lastupdate_desc"
+    @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
+    @State private var selectedSortIDByTab: [String: String] = [:]
+    @State private var rowsByTab: [String: [HomeFeedRow]] = [:]
+    @State private var recentTopicTabOrder: [String] = []
+    @State private var loadedTabs: Set<String> = []
+    @State private var loadingTabs: Set<String> = []
+    @State private var loadingMoreTabs: Set<String> = []
+    @State private var pageByTab: [String: Int] = [:]
+    @State private var hasMoreByTab: [String: Bool] = [:]
+    @State private var isTogglingFollow = false
+    @State private var headerHeight: CGFloat = 100
+    @State private var stripHeight: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
+    @State private var scrollOffsetByTab = TabScrollOffsetStore<String>()
+    @State private var hasInitialized = false
+    @State private var didResolveTopicMetadata = false
+
+    private var showCollapsedNavToolbar: Bool {
+        topic != nil && headerHeight > 1 && scrollOffset >= headerHeight * 0.55
+    }
+
+    private let fallbackSortOptions: [HomeSection] = [
+        HomeSection(id: "lastupdate_desc", title: "最新回复", subtitle: "lastupdate_desc", url: "", style: ""),
+        HomeSection(id: "dateline_desc", title: "最新发布", subtitle: "dateline_desc", url: "", style: ""),
+        HomeSection(id: "popular", title: "热门", subtitle: "popular", url: "", style: "")
+    ]
+
+    private let singleDefaultTopicTab = HomeSection(
+        id: "all_topic_feeds",
+        title: "讨论",
+        subtitle: "lastupdate_desc",
+        url: "",
+        style: ""
+    )
+
+    public init(tag: String) { self.tag = tag }
+
+    private var activeTabs: [HomeSection] {
+        if let apiTabs = (topic ?? appState.cachedTopicDetail(tag: tag))?.tabs, !apiTabs.isEmpty {
+            return apiTabs
+        }
+        if didResolveTopicMetadata {
+            return [singleDefaultTopicTab]
+        }
+        return []
+    }
+
+    private var selectedTabItem: HomeSection {
+        activeTabs.first { $0.id == activeTabID }
+            ?? activeTabs.first
+            ?? singleDefaultTopicTab
+    }
+
+    private func sortOptions(for tabItem: HomeSection) -> [HomeSection] {
+        if let dynamic = sortOptionsByTab[tabItem.id], !dynamic.isEmpty {
+            return dynamic
+        }
+        if tabItem.id == singleDefaultTopicTab.id || tabItem.title == "讨论" || tabItem.url.isEmpty {
+            return fallbackSortOptions
+        }
+        return []
+    }
+
+    private var currentSortOptions: [HomeSection] {
+        sortOptions(for: selectedTabItem)
+    }
+
+    private func selectedSortOption(for tabItem: HomeSection) -> HomeSection? {
+        let options = sortOptions(for: tabItem)
+        guard !options.isEmpty else { return nil }
+        if let chosenID = selectedSortIDByTab[tabItem.id],
+           let matched = options.first(where: { $0.id == chosenID }) {
+            return matched
+        }
+        return options.first
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if !didResolveTopicMetadata && activeTabs.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let activeTopicIdx = activeTabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
+                    ZStack(alignment: .top) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 0) {
+                                ForEach(Array(activeTabs.enumerated()), id: \.element.id) { idx, tabItem in
+                                    Group {
+                                        if abs(idx - activeTopicIdx) <= 1 {
+                                            topicFeedScrollPage(for: tabItem)
+                                        } else {
+                                            Color.clear
+                                        }
+                                    }
+                                    .containerRelativeFrame(.horizontal)
+                                    .frame(maxHeight: .infinity)
+                                    .id(tabItem.id)
+                                }
+                            }
+                            .scrollTargetLayout()
+                        }
+                        .scrollTargetBehavior(.paging)
+                        .scrollPosition(id: $scrolledTabID)
+                        .scrollClipDisabled()
+
+                        PinnedEntityHeaderOverlay(
+                            scrollOffset: scrollOffset,
+                            hasHeader: true,
+                            headerHeight: $headerHeight,
+                            stripHeight: $stripHeight
+                        ) {
+                            if let currentTopic = topic ?? appState.cachedTopicDetail(tag: tag) {
+                                topicHeaderCard(currentTopic)
+                                    .padding(.top, 8)
+                            } else {
+                                topicPlaceholderHeaderCard
+                                    .padding(.top, 8)
+                            }
+                        } tabStrip: {
+                            if activeTabs.count > 1 {
+                                FloatingTabStrip(
+                                    items: activeTabs,
+                                    selection: selectedTabItem,
+                                    titleProvider: \.title,
+                                    onSelect: { option in
+                                        activeTabID = option.id
+                                    },
+                                    onReselect: { option in
+                                        withAnimation(.snappy) {
+                                            proxy.scrollTo("topic-top-\(option.id)", anchor: .top)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .c001PageBackground()
+            .navigationTitle(topic?.title.isEmpty == false ? TopicItem.cleanTitle(topic!.title) : TopicItem.cleanTitle(tag))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let topic, showCollapsedNavToolbar {
+                    let navLines = topicNavLines(topic)
+                    CollapsedNavEntityToolbar(
+                        avatarURL: topic.logo,
+                        primaryLine: navLines.primary,
+                        secondaryLine: navLines.secondary,
+                        isFollowed: topic.isFollowed,
+                        showFollowButton: true,
+                        isDisabled: isTogglingFollow,
+                        fallbackSystemImage: "number",
+                        onTapAvatar: {
+                            withAnimation(.snappy) {
+                                proxy.scrollTo("topic-top-\(selectedTabItem.id)", anchor: .top)
+                            }
+                        },
+                        onTapFollow: {
+                            Task { await toggleFollow(topic) }
+                        }
+                    )
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    let cleanTag = TopicItem.cleanTitle(topic?.title.isEmpty == false ? topic!.title : tag)
+                    Button {
+                        appState.push(.scopedSearch(
+                            context: ScopedSearchContext(
+                                kind: .topic,
+                                title: cleanTag,
+                                pageType: "tag",
+                                pageParam: cleanTag
+                            ),
+                            transitionID: nil
+                        ))
+                    } label: {
+                        Label("搜索话题", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("搜索话题")
+
+                    if !currentSortOptions.isEmpty {
+                        let tab = selectedTabItem
+                        let options = currentSortOptions
+                        let selectedID = selectedSortOption(for: tab)?.id ?? options[0].id
+                        Menu {
+                            ForEach(options) { opt in
+                                Button {
+                                    selectedSortIDByTab[tab.id] = opt.id
+                                    Task { await reloadFeeds(for: tab, force: true) }
+                                } label: {
+                                    HStack {
+                                        Text(opt.title)
+                                        if opt.id == selectedID {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("排序方式", systemImage: "arrow.up.arrow.down")
+                        }
+                        .accessibilityLabel("排序方式")
+                    }
+                }
+            }
+            .animation(.snappy(duration: 0.24), value: !currentSortOptions.isEmpty)
+            .animation(.easeInOut(duration: 0.18), value: showCollapsedNavToolbar)
+            .onChange(of: scrolledTabID) { _, newValue in
+                if let newValue, newValue != activeTabID {
+                    activeTabID = newValue
+                }
+            }
+            .onChange(of: activeTabID) { _, newValue in
+                appState.pageTabSelections["topic-\(tag)"] = newValue
+                if scrolledTabID != newValue {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        scrolledTabID = newValue
+                    }
+                }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    scrollOffset = scrollOffsetByTab[newValue]
+                }
+                if let target = activeTabs.first(where: { $0.id == newValue }) {
+                    Task { await reloadFeeds(for: target, force: false) }
+                }
+            }
+            .onAppear {
+                if topic == nil, let cached = appState.cachedTopicDetail(tag: tag) {
+                    topic = cached
+                    didResolveTopicMetadata = true
+                }
+            }
+            .task(id: tag) {
+                if topic == nil, let cached = appState.cachedTopicDetail(tag: tag) {
+                    topic = cached
+                }
+                guard !hasInitialized || topic == nil else { return }
+                var loadedTopic = try? await API.topicDetail(tag: tag)
+                if var fetched = loadedTopic {
+                    if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
+                        fetched.isFollowed = true
+                    }
+                    appState.cacheTopicDetail(fetched, forTag: tag)
+                    loadedTopic = appState.cachedTopicDetail(tag: tag) ?? fetched
+                }
+                hasInitialized = (loadedTopic != nil)
+                let effectiveTopic = loadedTopic ?? topic
+                let resolvedTabs = (effectiveTopic?.tabs.isEmpty == false) ? effectiveTopic!.tabs : [singleDefaultTopicTab]
+                let saved = appState.pageTabSelections["topic-\(tag)"]
+                let initialTab: HomeSection? = if let saved, let matchedSaved = resolvedTabs.first(where: { $0.id == saved }) {
+                    matchedSaved
+                } else if let apiSel = effectiveTopic?.selectedTab, !apiSel.isEmpty,
+                          let matchedAPI = resolvedTabs.first(where: { $0.subtitle == apiSel || $0.id == apiSel || $0.title == apiSel }) {
+                    matchedAPI
+                } else {
+                    resolvedTabs.first
+                }
+                withAnimation(.smooth(duration: 0.24)) {
+                    if let loadedTopic {
+                        topic = loadedTopic
+                    }
+                    if let initialTab {
+                        activeTabID = initialTab.id
+                        scrolledTabID = initialTab.id
+                    }
+                    didResolveTopicMetadata = true
+                }
+                if let initialTab {
+                    await reloadFeeds(for: initialTab, force: !loadedTabs.contains(initialTab.id))
+                }
+            }
+        }
+    }
+
+    private var topicPlaceholderHeaderCard: some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(.secondarySystemFill))
+                .frame(width: 58, height: 58)
+                .overlay {
+                    Image(systemName: "number")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(TopicItem.cleanTitle(tag))
+                    .font(.headline)
+                Text("正在加载话题信息…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(16)
+        .c001CardStyle(cornerRadius: 22)
+        .padding(.horizontal, 12)
+    }
+
+    private func topicHeaderCard(_ topic: TopicItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                RemoteImageView(url: topic.logo, maxPixelSize: 180)
+                    .frame(width: 58, height: 58)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(TopicItem.cleanTitle(topic.title)).font(.headline)
+                        if !topic.ratingScore.isEmpty {
+                            Label("\(topic.ratingScore) 分", systemImage: "star.fill")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.15), in: Capsule())
+                                .foregroundStyle(Color.orange)
+                        }
+                    }
+                    Text(topicStatsText(topic))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !topic.description.isEmpty {
+                        Text(topic.description)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(topic.isFollowed ? "已关注" : "关注") {
+                    Task { await toggleFollow(topic) }
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .foregroundStyle(topic.isFollowed ? Color.primary : Color.white)
+                .background(topic.isFollowed ? Color(uiColor: .tertiarySystemFill) : Color.accentColor, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(
+                            topic.isFollowed ? Color(uiColor: .separator).opacity(0.45) : Color.white.opacity(0.28),
+                            lineWidth: 0.8
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isTogglingFollow)
+            }
+
+            if !topic.ratingDimensions.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(topic.ratingDimensions.prefix(4)) { dim in
+                        HStack(spacing: 8) {
+                            Text(dim.name)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 56, alignment: .leading)
+                                .lineLimit(1)
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.08))
+                                    Capsule()
+                                        .fill(Color.orange)
+                                        .frame(width: max(4, geo.size.width * min(1.0, max(0, dim.score / 10.0))))
+                                }
+                            }
+                            .frame(height: 5)
+                            Text(String(format: "%.1f", dim.score))
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .frame(width: 26, alignment: .trailing)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(16)
+        .c001CardStyle(cornerRadius: 22)
+        .padding(.horizontal, 12)
+    }
+
+    private func topicFeedScrollPage(for tabItem: HomeSection) -> some View {
+        let rows = rowsByTab[tabItem.id] ?? []
+        let isLoadingTab = loadingTabs.contains(tabItem.id)
+        let hasLoaded = loadedTabs.contains(tabItem.id)
+
+        let hasStrip = activeTabs.count > 1
+        let topInsetHeight = headerHeight + (hasStrip ? max(stripHeight, 52) : 10)
+
+        return ScrollView {
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: max(0, topInsetHeight))
+                    .id("topic-top-\(tabItem.id)")
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if (!hasLoaded || isLoadingTab) && rows.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else if rows.isEmpty {
+                        ContentUnavailableView("暂无话题动态", systemImage: "number")
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                    } else {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 { Task { await loadMore(for: tabItem) } }
+                                }
+                        }
+                    }
+                }
+                .padding(.bottom, 16)
+            }
+        }
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y + geo.contentInsets.top
+        } action: { _, newOffset in
+            guard tabItem.id == activeTabID else { return }
+            scrollOffsetByTab[tabItem.id] = newOffset
+            let collapseBoundary = headerHeight + 24
+            if newOffset <= collapseBoundary || scrollOffset <= collapseBoundary {
+                if abs(newOffset - scrollOffset) > 0.5 || (newOffset <= 0 && scrollOffset > 0) {
+                    scrollOffset = newOffset
+                }
+            }
+        }
+        .refreshable {
+            if var fetched = try? await API.topicDetail(tag: tag) {
+                if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
+                    fetched.isFollowed = true
+                }
+                appState.cacheTopicDetail(fetched, forTag: tag)
+                topic = appState.cachedTopicDetail(tag: tag) ?? fetched
+            }
+            await reloadFeeds(for: tabItem, force: true)
+        }
+    }
+
+    private func topicNavLines(_ topic: TopicItem) -> (primary: String, secondary: String) {
+        let primary: String
+        if !topic.hotNumText.isEmpty {
+            primary = "\(topic.hotNumText) 热度"
+        } else if topic.hotNum > 0 {
+            primary = "\(Formatting.count(topic.hotNum)) 热度"
+        } else if topic.feedNum > 0 {
+            primary = "\(Formatting.count(topic.feedNum)) 讨论"
+        } else if !topic.feedNumText.isEmpty {
+            primary = "\(topic.feedNumText) 讨论"
+        } else {
+            primary = TopicItem.cleanTitle(topic.title)
+        }
+        let discussPart = topic.feedNum > 0
+            ? "\(Formatting.count(topic.feedNum)) 讨论"
+            : (!topic.feedNumText.isEmpty ? "\(topic.feedNumText) 讨论" : "")
+        let followPart = "\(Formatting.count(topic.followNum)) 关注"
+        let secondary = discussPart.isEmpty || primary.contains("讨论")
+            ? followPart
+            : "\(discussPart) · \(followPart)"
+        return (primary, secondary)
+    }
+
+    private func topicStatsText(_ topic: TopicItem) -> String {
+        let primary: String
+        if topic.feedNum > 0 {
+            primary = "\(Formatting.count(topic.feedNum)) 讨论"
+        } else if !topic.feedNumText.isEmpty {
+            primary = "\(topic.feedNumText) 讨论"
+        } else if !topic.hotNumText.isEmpty {
+            primary = "\(topic.hotNumText) 热度"
+        } else if topic.hotNum > 0 {
+            primary = "\(Formatting.count(topic.hotNum)) 热度"
+        } else {
+            primary = "0 讨论"
+        }
+        return "\(primary) · \(Formatting.count(topic.followNum)) 关注"
+    }
+
+    private func touchTopicTab(_ id: String) {
+        recentTopicTabOrder.removeAll { $0 == id }
+        recentTopicTabOrder.append(id)
+        while recentTopicTabOrder.count > 5 {
+            let evicted = recentTopicTabOrder.removeFirst()
+            guard evicted != id, evicted != activeTabID else { continue }
+            rowsByTab.removeValue(forKey: evicted)
+            loadedTabs.remove(evicted)
+            pageByTab.removeValue(forKey: evicted)
+            hasMoreByTab.removeValue(forKey: evicted)
+        }
+    }
+
+    private func reloadFeeds(for tabItem: HomeSection, force: Bool) async {
+        touchTopicTab(tabItem.id)
+        if !force && (loadedTabs.contains(tabItem.id) || loadingTabs.contains(tabItem.id)) { return }
+        loadingTabs.insert(tabItem.id)
+        defer {
+            loadingTabs.remove(tabItem.id)
+        }
+        pageByTab[tabItem.id] = 1
+        hasMoreByTab[tabItem.id] = true
+        let activeTag = topic?.title.isEmpty == false ? topic!.title : tag
+        let chosenSort = selectedSortOption(for: tabItem)
+        do {
+            let fetched: [HomeFeedRow]
+            if let chosenSort, !chosenSort.url.isEmpty {
+                fetched = try await API.linkFeed(link: chosenSort.url, page: 1)
+            } else {
+                let listType = chosenSort?.id ?? "lastupdate_desc"
+                fetched = try await API.topicTabFeeds(
+                    tag: activeTag,
+                    topicID: topic?.id,
+                    tab: tabItem,
+                    listType: listType,
+                    page: 1
+                )
+            }
+            let extracted = SortBarExtractor.extract(from: fetched)
+            if !extracted.options.isEmpty {
+                sortOptionsByTab[tabItem.id] = extracted.options
+                if selectedSortIDByTab[tabItem.id] == nil,
+                   !extracted.selectedTitle.isEmpty,
+                   let matched = extracted.options.first(where: { $0.title == extracted.selectedTitle }) {
+                    selectedSortIDByTab[tabItem.id] = matched.id
+                }
+            }
+            withAnimation(.smooth(duration: 0.24)) {
+                rowsByTab[tabItem.id] = extracted.filteredRows
+                loadedTabs.insert(tabItem.id)
+            }
+            hasMoreByTab[tabItem.id] = !extracted.filteredRows.isEmpty
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMore(for tabItem: HomeSection) async {
+        guard hasMoreByTab[tabItem.id] != false,
+              !loadingTabs.contains(tabItem.id),
+              !loadingMoreTabs.contains(tabItem.id) else { return }
+        loadingMoreTabs.insert(tabItem.id)
+        defer { loadingMoreTabs.remove(tabItem.id) }
+        let next = (pageByTab[tabItem.id] ?? 1) + 1
+        let activeTag = topic?.title.isEmpty == false ? topic!.title : tag
+        let chosenSort = selectedSortOption(for: tabItem)
+        let fetched: [HomeFeedRow]?
+        if let chosenSort, !chosenSort.url.isEmpty {
+            fetched = try? await API.linkFeed(link: chosenSort.url, page: next)
+        } else {
+            let listType = chosenSort?.id ?? "lastupdate_desc"
+            fetched = try? await API.topicTabFeeds(
+                tag: activeTag,
+                topicID: topic?.id,
+                tab: tabItem,
+                listType: listType,
+                page: next
+            )
+        }
+        if let fetched {
+            let cleaned = SortBarExtractor.extract(from: fetched).filteredRows
+            let current = rowsByTab[tabItem.id] ?? []
+            var seen = Set(current.map(\.id))
+            let unique = cleaned.filter { seen.insert($0.id).inserted }
+            rowsByTab[tabItem.id] = current + unique
+            hasMoreByTab[tabItem.id] = !unique.isEmpty
+            if unique.isEmpty {
+                appState.showToast("没有更多内容了")
+            } else {
+                pageByTab[tabItem.id] = next
+            }
+        }
+    }
+
+    private func toggleFollow(_ current: TopicItem) async {
+        guard appState.accounts.isLoggedIn else { appState.showLoginSheet = true; return }
+        guard !isTogglingFollow else { return }
+        let rawTitle = current.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTag = rawTitle.isEmpty ? tag.trimmingCharacters(in: .whitespacesAndNewlines) : rawTitle
+        guard !targetTag.isEmpty else {
+            appState.showToast("话题标签为空")
+            return
+        }
+        isTogglingFollow = true
+        defer { isTogglingFollow = false }
+        let next = !current.isFollowed
+        let prevCount = current.followNum
+        topic?.isFollowed = next
+        if next {
+            topic?.followNum += 1
+        } else if (topic?.followNum ?? 0) > 0 {
+            topic?.followNum -= 1
+        }
+        do {
+            try await API.followTopic(tag: targetTag, follow: next)
+            if let updated = topic {
+                appState.cacheTopicDetail(updated, forTag: tag, explicitFollowChange: true)
+            }
+            appState.showToast(next ? "已关注话题" : "已取消关注")
+        } catch {
+            let msg = error.localizedDescription
+            if next && (msg.contains("已经关注") || msg.contains("不能重复") || msg.contains("已关注")) {
+                topic?.isFollowed = true
+                topic?.followNum = prevCount
+                if let updated = topic {
+                    appState.cacheTopicDetail(updated, forTag: tag, explicitFollowChange: true)
+                }
+                appState.showToast("已关注话题")
+            } else if !next && (msg.contains("未关注") || msg.contains("还没有关注")) {
+                topic?.isFollowed = false
+                topic?.followNum = prevCount
+                if let updated = topic {
+                    appState.cacheTopicDetail(updated, forTag: tag, explicitFollowChange: true)
+                }
+            } else {
+                topic?.isFollowed = !next
+                topic?.followNum = prevCount
+                _ = await appState.handleAPIError(error)
+            }
+        }
+    }
+}
+
+// MARK: - Product Detail
+
+public struct ProductDetailView: View {
+    public let productID: String
+    public let initialTitle: String?
+
+    @Environment(AppState.self) private var appState
+    @State private var product: ProductItem?
+    @State private var apiTabs: [HomeSection] = []
+    @State private var activeTabID = "all_product_feeds"
+    @State private var scrolledTabID: String? = "all_product_feeds"
+    @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
+    @State private var selectedSortIDByTab: [String: String] = [:]
+    @State private var rowsByTab: [String: [HomeFeedRow]] = [:]
+    @State private var recentProductTabOrder: [String] = []
+    @State private var loadedTabs: Set<String> = []
+    @State private var loadingTabs: Set<String> = []
+    @State private var loadingMoreTabs: Set<String> = []
+    @State private var pageByTab: [String: Int] = [:]
+    @State private var hasMoreByTab: [String: Bool] = [:]
+    @State private var isLoadingHeader = true
+    @State private var isTogglingFollow = false
+    @State private var headerHeight: CGFloat = 112
+    @State private var stripHeight: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
+    @State private var scrollOffsetByTab = TabScrollOffsetStore<String>()
+    @State private var hasInitialized = false
+    @State private var didResolveProductTabs = false
+
+    private var showCollapsedNavToolbar: Bool {
+        product != nil && headerHeight > 1 && scrollOffset >= headerHeight * 0.55
+    }
+    @State private var productVariants: [ProductConfigVariant] = []
+    @State private var productSpecs: [ProductSpecEntry] = []
+    @State private var variantSpecSectionsByID: [String: [ProductSpecSection]] = [:]
+    @State private var loadingVariantSpecIDs: Set<String> = []
+    @State private var selectedVariantID: String = ""
+    @State private var isLoadingSpecs = false
+    @State private var showCompareSheet = false
+
+    private let fallbackTabs: [ChoiceChip] = [
+        ChoiceChip(id: "all_product_feeds", title: "讨论"),
+        ChoiceChip(id: "__specs__", title: "参数")
+    ]
+
+    private let fallbackSortOptions: [HomeSection] = [
+        HomeSection(id: "lastupdate_desc", title: "最新回复", subtitle: "lastupdate_desc", url: "", style: ""),
+        HomeSection(id: "dateline_desc", title: "最新发布", subtitle: "dateline_desc", url: "", style: ""),
+        HomeSection(id: "popular", title: "热门讨论", subtitle: "popular", url: "", style: "")
+    ]
+
+    public init(productID: String, initialTitle: String? = nil) {
+        self.productID = productID
+        self.initialTitle = initialTitle
+    }
+
+    private func isConfigTab(id: String, title: String) -> Bool {
+        let lowerID = id.lowercased()
+        return id == "__specs__"
+            || title.contains("参数")
+            || title.contains("配置")
+            || lowerID.contains("config")
+            || lowerID.contains("param")
+    }
+
+    private var activeChips: [ChoiceChip] {
+        let effectiveTabs = !apiTabs.isEmpty ? apiTabs : (product?.tabs ?? appState.cachedProductDetail(id: productID)?.tabs ?? [])
+        if !effectiveTabs.isEmpty {
+            var base = effectiveTabs.map { ChoiceChip(id: $0.url, title: $0.title) }
+            if !base.contains(where: { isConfigTab(id: $0.id, title: $0.title) }) {
+                base.append(ChoiceChip(id: "__specs__", title: "参数"))
+            }
+            return base
+        }
+        if didResolveProductTabs {
+            return fallbackTabs
+        }
+        return []
+    }
+
+    private var selectedChip: ChoiceChip {
+        activeChips.first { $0.id == activeTabID }
+            ?? activeChips.first
+            ?? fallbackTabs[0]
+    }
+
+    private func sortOptions(for chip: ChoiceChip) -> [HomeSection] {
+        if isConfigTab(id: chip.id, title: chip.title) { return [] }
+        if let dynamic = sortOptionsByTab[chip.id], !dynamic.isEmpty {
+            return dynamic
+        }
+        if chip.title == "讨论" || chip.id == "all_product_feeds" || apiTabs.isEmpty {
+            return fallbackSortOptions
+        }
+        return []
+    }
+
+    private var currentSortOptions: [HomeSection] {
+        sortOptions(for: selectedChip)
+    }
+
+    private func selectedSortOption(for tabID: String) -> HomeSection? {
+        guard let chip = activeChips.first(where: { $0.id == tabID }) else { return nil }
+        let options = sortOptions(for: chip)
+        guard !options.isEmpty else { return nil }
+        if let chosenID = selectedSortIDByTab[tabID],
+           let matched = options.first(where: { $0.id == chosenID }) {
+            return matched
+        }
+        return options.first
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if !didResolveProductTabs && activeChips.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let activeProdIdx = activeChips.firstIndex(where: { $0.id == activeTabID }) ?? 0
+                    ZStack(alignment: .top) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 0) {
+                                ForEach(Array(activeChips.enumerated()), id: \.element.id) { idx, chip in
+                                    Group {
+                                        if abs(idx - activeProdIdx) <= 1 {
+                                            productFeedPage(for: chip)
+                                        } else {
+                                            Color.clear
+                                        }
+                                    }
+                                    .containerRelativeFrame(.horizontal)
+                                    .frame(maxHeight: .infinity)
+                                    .id(chip.id)
+                                }
+                            }
+                            .scrollTargetLayout()
+                        }
+                        .scrollTargetBehavior(.paging)
+                        .scrollPosition(id: $scrolledTabID)
+                        .scrollClipDisabled()
+
+                        PinnedEntityHeaderOverlay(
+                            scrollOffset: scrollOffset,
+                            hasHeader: product != nil || appState.cachedProductDetail(id: productID) != nil || (initialTitle?.isEmpty == false),
+                            headerHeight: $headerHeight,
+                            stripHeight: $stripHeight
+                        ) {
+                            if let currentProduct = product ?? appState.cachedProductDetail(id: productID) {
+                                productHeaderCard(currentProduct)
+                                    .padding(.top, 8)
+                            } else if let initialTitle, !initialTitle.isEmpty {
+                                HStack(spacing: 12) {
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(Color(.secondarySystemFill))
+                                        .frame(width: 60, height: 60)
+                                        .overlay {
+                                            Image(systemName: "iphone")
+                                                .font(.title3.weight(.semibold))
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(initialTitle).font(.headline)
+                                        Text("正在加载数码详情…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                }
+                                .padding(16)
+                                .c001CardStyle(cornerRadius: 22)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                            }
+                        } tabStrip: {
+                            if !activeChips.isEmpty {
+                                FloatingTabStrip(
+                                    items: activeChips,
+                                    selection: selectedChip,
+                                    titleProvider: \.title,
+                                    onSelect: { chip in
+                                        activeTabID = chip.id
+                                    },
+                                    onReselect: { chip in
+                                        withAnimation(.snappy) {
+                                            proxy.scrollTo("product-top-\(chip.id)", anchor: .top)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .c001PageBackground()
+            .navigationTitle(product?.title.isEmpty == false ? product!.title : (initialTitle ?? ""))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let product, showCollapsedNavToolbar {
+                    let line1 = [
+                        product.score.isEmpty ? nil : "评分 \(product.score)",
+                        product.priceText.isEmpty ? nil : product.priceText
+                    ].compactMap { $0 }.joined(separator: " · ")
+                    let line2 = "\(Formatting.count(product.followNum)) 关注"
+                        + (product.feedNum > 0 ? " · \(Formatting.count(product.feedNum)) 讨论" : "")
+                    CollapsedNavEntityToolbar(
+                        avatarURL: product.logo,
+                        primaryLine: line1.isEmpty ? product.subtitle : line1,
+                        secondaryLine: line2,
+                        isFollowed: product.isFollowed,
+                        showFollowButton: true,
+                        isDisabled: isTogglingFollow,
+                        fallbackSystemImage: "iphone",
+                        onTapAvatar: {
+                            withAnimation(.snappy) {
+                                proxy.scrollTo("product-top-\(activeTabID)", anchor: .top)
+                            }
+                        },
+                        onTapFollow: {
+                            Task { await toggleFollow(product) }
+                        }
+                    )
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    let scopedTitle = product?.title.isEmpty == false ? product!.title : (initialTitle ?? "数码设备")
+                    let scopedID = (product?.id.isEmpty == false ? product!.id : productID)
+                    Button {
+                        appState.push(.scopedSearch(
+                            context: ScopedSearchContext(
+                                kind: .product,
+                                title: scopedTitle,
+                                pageType: "product_phone",
+                                pageParam: scopedID
+                            ),
+                            transitionID: nil
+                        ))
+                    } label: {
+                        Label("搜索数码", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("搜索数码")
+
+                    if !currentSortOptions.isEmpty {
+                        let chip = selectedChip
+                        let options = currentSortOptions
+                        let selectedID = selectedSortOption(for: chip.id)?.id ?? options[0].id
+                        Menu {
+                            ForEach(options) { opt in
+                                Button {
+                                    selectedSortIDByTab[chip.id] = opt.id
+                                    Task { await reloadFeeds(for: chip.id, force: true) }
+                                } label: {
+                                    HStack {
+                                        Text(opt.title)
+                                        if opt.id == selectedID {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("排序方式", systemImage: "arrow.up.arrow.down")
+                        }
+                        .accessibilityLabel("排序方式")
+                    }
+                }
+            }
+            .animation(.snappy(duration: 0.24), value: !currentSortOptions.isEmpty)
+            .animation(.easeInOut(duration: 0.18), value: showCollapsedNavToolbar)
+            .onChange(of: scrolledTabID) { _, newValue in
+                if let newValue, newValue != activeTabID {
+                    activeTabID = newValue
+                }
+            }
+            .onChange(of: activeTabID) { _, newValue in
+                appState.pageTabSelections["product-\(productID)"] = newValue
+                if scrolledTabID != newValue {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        scrolledTabID = newValue
+                    }
+                }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    scrollOffset = scrollOffsetByTab[newValue]
+                }
+                if didResolveProductTabs {
+                    Task { await reloadFeeds(for: newValue, force: false) }
+                }
+            }
+            .onAppear {
+                if product == nil, let cached = appState.cachedProductDetail(id: productID) {
+                    product = cached
+                    if !cached.tabs.isEmpty { apiTabs = cached.tabs }
+                    didResolveProductTabs = true
+                }
+            }
+            .task(id: productID) {
+                if product == nil, let cached = appState.cachedProductDetail(id: productID) {
+                    product = cached
+                    if !cached.tabs.isEmpty { apiTabs = cached.tabs }
+                }
+                guard !hasInitialized || product == nil else { return }
+                hasInitialized = true
+                await reloadAll()
+            }
+            .sheet(isPresented: $showCompareSheet) {
+                let variants = !productVariants.isEmpty ? productVariants : (product?.configVariants ?? [])
+                ProductCompareSheet(
+                    productTitle: product?.title ?? initialTitle ?? "机型对比",
+                    variants: variants,
+                    preloadedSectionsByID: variantSpecSectionsByID
+                )
+            }
+        }
+    }
+
+    private func productFeedPage(for chip: ChoiceChip) -> some View {
+        let rows = rowsByTab[chip.id] ?? []
+        let isLoadingTab = loadingTabs.contains(chip.id)
+        let hasLoaded = loadedTabs.contains(chip.id)
+        let isSpecsTab = isConfigTab(id: chip.id, title: chip.title)
+
+        let hasStrip = activeChips.count > 1
+        let baseHeader = (product != nil || appState.cachedProductDetail(id: productID) != nil || (initialTitle?.isEmpty == false)) ? headerHeight : 0
+        let topInsetHeight = baseHeader + (hasStrip ? max(stripHeight, 52) : 10)
+
+        return ScrollView {
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: max(0, topInsetHeight))
+                    .id("product-top-\(chip.id)")
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if isSpecsTab {
+                        productSpecsSection()
+                    } else if (!hasLoaded || isLoadingTab) && rows.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else if rows.isEmpty {
+                        ContentUnavailableView("暂无该机型动态", systemImage: "iphone")
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                    } else {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 { Task { await loadMore(for: chip.id) } }
+                                }
+                        }
+                    }
+                }
+                .padding(.bottom, 16)
+            }
+        }
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y + geo.contentInsets.top
+        } action: { _, newOffset in
+            guard chip.id == activeTabID else { return }
+            scrollOffsetByTab[chip.id] = newOffset
+            let collapseBoundary = headerHeight + 24
+            if newOffset <= collapseBoundary || scrollOffset <= collapseBoundary {
+                if abs(newOffset - scrollOffset) > 0.5 || (newOffset <= 0 && scrollOffset > 0) {
+                    scrollOffset = newOffset
+                }
+            }
+        }
+        .refreshable {
+            await reloadAll()
+        }
+    }
+
+    private func productHeaderCard(_ product: ProductItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                RemoteImageView(url: product.logo, maxPixelSize: 180)
+                    .frame(width: 60, height: 60)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(product.title).font(.headline)
+                    let stats = [
+                        product.score.isEmpty ? nil : "评分 \(product.score)",
+                        "\(Formatting.count(product.followNum)) 关注",
+                        product.feedNum > 0 ? "\(Formatting.count(product.feedNum)) 讨论" : nil
+                    ].compactMap { $0 }.joined(separator: " · ")
+                    Text(stats)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !product.priceText.isEmpty || !product.releaseTime.isEmpty {
+                        let meta = [product.priceText, product.releaseTime].filter { !$0.isEmpty }.joined(separator: " · ")
+                        Text(meta)
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(product.isFollowed ? "已关注" : "关注") {
+                    Task { await toggleFollow(product) }
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .foregroundStyle(product.isFollowed ? Color.primary : Color.white)
+                .background(product.isFollowed ? Color(uiColor: .tertiarySystemFill) : Color.accentColor, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(
+                            product.isFollowed ? Color(uiColor: .separator).opacity(0.45) : Color.white.opacity(0.28),
+                            lineWidth: 0.8
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isTogglingFollow)
+            }
+
+            if !product.specTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(product.specTags, id: \.self) { tagText in
+                            Text(tagText)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .scrollEdgeEffectHidden(true)
+            }
+
+            if !product.ratingDimensions.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(product.ratingDimensions.prefix(4)) { dim in
+                        HStack(spacing: 8) {
+                            Text(dim.name)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 56, alignment: .leading)
+                                .lineLimit(1)
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.08))
+                                    Capsule()
+                                        .fill(Color.orange)
+                                        .frame(width: max(4, geo.size.width * min(1.0, max(0, dim.score / 10.0))))
+                                }
+                            }
+                            .frame(height: 5)
+                            Text(String(format: "%.1f", dim.score))
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .frame(width: 26, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+
+            if !product.recommendReason.isEmpty {
+                Text(product.recommendReason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !product.description.isEmpty {
+                Text(FeedHTMLParser.plainText(product.description))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+        }
+        .padding(16)
+        .c001CardStyle(cornerRadius: 22)
+        .padding(.horizontal, 12)
+    }
+
+    @ViewBuilder
+    private func productSpecsSection() -> some View {
+        let variants = !productVariants.isEmpty ? productVariants : (product?.configVariants ?? [])
+        let activeVariant = variants.first { $0.id == selectedVariantID } ?? variants.first
+        let generalSpecs = !productSpecs.isEmpty ? productSpecs : (product?.specEntries ?? [])
+        let activeSections = activeVariant.flatMap { variantSpecSectionsByID[$0.id] } ?? []
+        let isLoadingActiveVariant = activeVariant.map { loadingVariantSpecIDs.contains($0.id) } ?? false
+
+        if isLoadingSpecs && variants.isEmpty && generalSpecs.isEmpty {
+            ProgressView("正在加载版本配置与参数…")
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 48)
+        } else if variants.isEmpty && generalSpecs.isEmpty {
+            ContentUnavailableView("暂无公开参数与版本配置", systemImage: "cpu")
+                .frame(maxWidth: .infinity, minHeight: 200)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                if !variants.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("版本配置")
+                                .font(.headline)
+                            Spacer()
+                            if variants.count >= 2 {
+                                Button {
+                                    showCompareSheet = true
+                                } label: {
+                                    Label("多版本参数对比", systemImage: "rectangle.split.2x1")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(variants) { variant in
+                                    let isSelected = activeVariant?.id == variant.id
+                                    Button {
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            selectedVariantID = variant.id
+                                        }
+                                        Task { await loadVariantSpecsIfNeeded(variant.id) }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(variant.title)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                                            if !variant.priceText.isEmpty {
+                                                Text(variant.priceText)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        )
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(isSelected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if let activeVariant {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if !activeVariant.priceText.isEmpty {
+                                    specRow(label: "参考价格", value: activeVariant.priceText)
+                                }
+                                if !activeVariant.releaseTime.isEmpty {
+                                    specRow(label: "发布日期", value: activeVariant.releaseTime)
+                                }
+                                if !activeVariant.keywords.isEmpty {
+                                    specRow(label: "配置要点", value: activeVariant.keywords)
+                                }
+                                if !activeVariant.description.isEmpty {
+                                    specRow(label: "版本说明", value: FeedHTMLParser.plainText(activeVariant.description))
+                                }
+                                ForEach(activeVariant.specs) { item in
+                                    specRow(label: item.label, value: item.value)
+                                }
+                            }
+                            .padding(.top, 4)
+                            .task(id: activeVariant.id) {
+                                await loadVariantSpecsIfNeeded(activeVariant.id)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .c001CardStyle(cornerRadius: 22)
+                    .padding(.horizontal, 12)
+
+                    if isLoadingActiveVariant && activeSections.isEmpty {
+                        ProgressView("正在加载该版本详细参数…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 20)
+                    }
+
+                    ForEach(activeSections) { section in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(section.title)
+                                .font(.headline)
+
+                            ForEach(Array(section.items.enumerated()), id: \.element.id) { idx, entry in
+                                let showGroup = !entry.group.isEmpty && (idx == 0 || section.items[idx - 1].group != entry.group)
+                                if showGroup {
+                                    Text(entry.group)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.top, idx == 0 ? 0 : 6)
+                                }
+                                specRow(label: entry.label, value: entry.value)
+                            }
+                        }
+                        .padding(14)
+                        .c001CardStyle(cornerRadius: 22)
+                        .padding(.horizontal, 12)
+                    }
+                }
+
+                if !generalSpecs.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("详细规格")
+                            .font(.headline)
+                        ForEach(generalSpecs) { entry in
+                            specRow(label: entry.label, value: entry.value)
+                        }
+                    }
+                    .padding(14)
+                    .c001CardStyle(cornerRadius: 22)
+                    .padding(.horizontal, 12)
+                }
+            }
+        }
+    }
+
+    private func specRow(label: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 88, alignment: .leading)
+            Text(value)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func reloadAll() async {
+        isLoadingHeader = true
+        var detail = try? await API.productDetail(id: productID)
+        if var fetched = detail {
+            if !fetched.isFollowed && (product?.isFollowed == true || appState.isEntityKnownFollowed(kind: "product", keys: [productID, fetched.id, fetched.title])) {
+                fetched.isFollowed = true
+            }
+            appState.cacheProductDetail(fetched)
+            detail = appState.cachedProductDetail(id: fetched.id) ?? fetched
+        }
+        withAnimation(.smooth(duration: 0.24)) {
+            if let detail {
+                product = detail
+            }
+            isLoadingHeader = false
+        }
+        if let detail {
+            if !detail.configVariants.isEmpty {
+                productVariants = detail.configVariants
+                if selectedVariantID.isEmpty, let firstVar = detail.configVariants.first?.id {
+                    selectedVariantID = firstVar
+                }
+            }
+            if !detail.specEntries.isEmpty {
+                productSpecs = detail.specEntries
+            }
+            if !detail.tabs.isEmpty {
+                apiTabs = detail.tabs
+            }
+        }
+        let resolvedChoices: [ChoiceChip] = {
+            var base: [ChoiceChip] = !apiTabs.isEmpty
+                ? apiTabs.map { ChoiceChip(id: $0.url, title: $0.title) }
+                : fallbackTabs
+            if !base.contains(where: { isConfigTab(id: $0.id, title: $0.title) }) {
+                base.append(ChoiceChip(id: "__specs__", title: "参数"))
+            }
+            return base
+        }()
+        let saved = appState.pageTabSelections["product-\(productID)"]
+        if let saved, resolvedChoices.contains(where: { $0.id == saved }) {
+            activeTabID = saved
+            scrolledTabID = saved
+        } else if let preferredDiscussion = resolvedChoices.first(where: {
+            !isConfigTab(id: $0.id, title: $0.title) && ($0.title.contains("讨论") || $0.id == "all_product_feeds")
+        })?.id ?? resolvedChoices.first(where: { !isConfigTab(id: $0.id, title: $0.title) })?.id ?? resolvedChoices.first?.id {
+            activeTabID = preferredDiscussion
+            scrolledTabID = preferredDiscussion
+        }
+        didResolveProductTabs = true
+        await reloadFeeds(for: activeTabID, force: true)
+    }
+
+    private func touchProductTab(_ id: String) {
+        recentProductTabOrder.removeAll { $0 == id }
+        recentProductTabOrder.append(id)
+        while recentProductTabOrder.count > 5 {
+            let evicted = recentProductTabOrder.removeFirst()
+            guard evicted != id, evicted != activeTabID, evicted != "__specs__" else { continue }
+            rowsByTab.removeValue(forKey: evicted)
+            loadedTabs.remove(evicted)
+            pageByTab.removeValue(forKey: evicted)
+            hasMoreByTab.removeValue(forKey: evicted)
+        }
+    }
+
+    private func reloadFeeds(for tabID: String, force: Bool) async {
+        touchProductTab(tabID)
+        if !force && (loadedTabs.contains(tabID) || loadingTabs.contains(tabID)) { return }
+        let chipTitle = activeChips.first(where: { $0.id == tabID })?.title ?? ""
+        if isConfigTab(id: tabID, title: chipTitle) {
+            isLoadingSpecs = true
+            let variants = !productVariants.isEmpty ? productVariants : (product?.configVariants ?? [])
+            if variants.isEmpty || productSpecs.isEmpty {
+                let result = await API.productConfig(productID: productID, tabURL: tabID == "__specs__" ? nil : tabID)
+                if productVariants.isEmpty && !result.variants.isEmpty {
+                    productVariants = result.variants
+                    if selectedVariantID.isEmpty, let firstID = result.variants.first?.id {
+                        selectedVariantID = firstID
+                    }
+                }
+                if !result.specs.isEmpty {
+                    var merged = productSpecs
+                    for s in result.specs where !merged.contains(where: { $0.label == s.label }) {
+                        merged.append(s)
+                    }
+                    productSpecs = merged
+                }
+            }
+            let targetVariantID = !selectedVariantID.isEmpty ? selectedVariantID : (productVariants.first?.id ?? "")
+            if !targetVariantID.isEmpty {
+                await loadVariantSpecsIfNeeded(targetVariantID)
+            }
+            isLoadingSpecs = false
+            loadedTabs.insert(tabID)
+            hasMoreByTab[tabID] = false
+            return
+        }
+
+        loadingTabs.insert(tabID)
+        defer {
+            loadingTabs.remove(tabID)
+        }
+        pageByTab[tabID] = 1
+        hasMoreByTab[tabID] = true
+        let chosenSort = selectedSortOption(for: tabID)
+        let tabURL: String? = (apiTabs.isEmpty || tabID == "all_product_feeds") ? nil : tabID
+        let sort = chosenSort?.id ?? "lastupdate_desc"
+        do {
+            let fetched: [HomeFeedRow]
+            if let chosenSort, !chosenSort.url.isEmpty {
+                fetched = try await API.linkFeed(link: chosenSort.url, page: 1)
+            } else {
+                fetched = try await API.productFeeds(
+                    productID: productID,
+                    title: product?.title ?? "",
+                    tabURL: tabURL,
+                    listType: sort,
+                    page: 1
+                )
+            }
+            let extracted = SortBarExtractor.extract(from: fetched)
+            if !extracted.options.isEmpty {
+                sortOptionsByTab[tabID] = extracted.options
+                if selectedSortIDByTab[tabID] == nil,
+                   !extracted.selectedTitle.isEmpty,
+                   let matched = extracted.options.first(where: { $0.title == extracted.selectedTitle }) {
+                    selectedSortIDByTab[tabID] = matched.id
+                }
+            }
+            withAnimation(.smooth(duration: 0.24)) {
+                rowsByTab[tabID] = extracted.filteredRows
+                loadedTabs.insert(tabID)
+            }
+            hasMoreByTab[tabID] = !extracted.filteredRows.isEmpty
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMore(for tabID: String) async {
+        let chipTitle = activeChips.first(where: { $0.id == tabID })?.title ?? ""
+        guard !isConfigTab(id: tabID, title: chipTitle) else { return }
+        guard hasMoreByTab[tabID] != false,
+              !loadingTabs.contains(tabID),
+              !loadingMoreTabs.contains(tabID) else { return }
+        loadingMoreTabs.insert(tabID)
+        defer { loadingMoreTabs.remove(tabID) }
+        let next = (pageByTab[tabID] ?? 1) + 1
+        let chosenSort = selectedSortOption(for: tabID)
+        let tabURL: String? = (apiTabs.isEmpty || tabID == "all_product_feeds") ? nil : tabID
+        let sort = chosenSort?.id ?? "lastupdate_desc"
+        let fetched: [HomeFeedRow]?
+        if let chosenSort, !chosenSort.url.isEmpty {
+            fetched = try? await API.linkFeed(link: chosenSort.url, page: next)
+        } else {
+            fetched = try? await API.productFeeds(
+                productID: productID,
+                title: product?.title ?? "",
+                tabURL: tabURL,
+                listType: sort,
+                page: next
+            )
+        }
+        if let fetched {
+            let cleaned = SortBarExtractor.extract(from: fetched).filteredRows
+            let current = rowsByTab[tabID] ?? []
+            var seen = Set(current.map(\.id))
+            let unique = cleaned.filter { seen.insert($0.id).inserted }
+            rowsByTab[tabID] = current + unique
+            hasMoreByTab[tabID] = !unique.isEmpty
+            if unique.isEmpty {
+                appState.showToast("没有更多内容了")
+            } else {
+                pageByTab[tabID] = next
+            }
+        }
+    }
+
+    private func loadVariantSpecsIfNeeded(_ variantID: String) async {
+        guard !variantID.isEmpty,
+              !variantID.hasPrefix("cfg-"),
+              variantSpecSectionsByID[variantID] == nil,
+              !loadingVariantSpecIDs.contains(variantID) else {
+            return
+        }
+        loadingVariantSpecIDs.insert(variantID)
+        defer { loadingVariantSpecIDs.remove(variantID) }
+        let fetched = await API.productConfigInfo(configID: variantID)
+        variantSpecSectionsByID[variantID] = fetched
+    }
+
+    private func toggleFollow(_ current: ProductItem) async {
+        guard appState.accounts.isLoggedIn else { appState.showLoginSheet = true; return }
+        guard !isTogglingFollow else { return }
+        isTogglingFollow = true
+        defer { isTogglingFollow = false }
+        let next = !current.isFollowed
+        let prevCount = current.followNum
+        product?.isFollowed = next
+        if next {
+            product?.followNum += 1
+        } else if (product?.followNum ?? 0) > 0 {
+            product?.followNum -= 1
+        }
+        do {
+            try await API.followProduct(id: current.id, follow: next)
+            if let updated = product {
+                appState.cacheProductDetail(updated, explicitFollowChange: true)
+            }
+            appState.showToast(next ? "已关注机型" : "已取消关注")
+        } catch {
+            let msg = error.localizedDescription
+            if next && (msg.contains("已经关注") || msg.contains("不能重复") || msg.contains("已关注")) {
+                product?.isFollowed = true
+                product?.followNum = prevCount
+                if let updated = product {
+                    appState.cacheProductDetail(updated, explicitFollowChange: true)
+                }
+                appState.showToast("已关注机型")
+            } else if !next && (msg.contains("未关注") || msg.contains("还没有关注")) {
+                product?.isFollowed = false
+                product?.followNum = prevCount
+                if let updated = product {
+                    appState.cacheProductDetail(updated, explicitFollowChange: true)
+                }
+            } else {
+                product?.isFollowed = !next
+                product?.followNum = prevCount
+                _ = await appState.handleAPIError(error)
+            }
+        }
+    }
+}
+
+// MARK: - App Detail
+
+public struct AppDetailView: View {
+    public let appID: String
+    public let initialTitle: String?
+
+    @Environment(AppState.self) private var appState
+    @Environment(\.zoomNamespace) private var zoomNamespace
+    @State private var transitionSeed = UUID().uuidString
+    @State private var app: AppItem?
+    @State private var comments: [HomeFeedRow] = []
+    @State private var sortMode = "lastupdate_desc"
+    @State private var hasLoaded = false
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var isTogglingFollow = false
+    @State private var showCollapsedNavToolbar = false
+    @State private var page = 1
+    @State private var hasMore = true
+
+    public init(appID: String, initialTitle: String? = nil) {
+        self.appID = appID
+        self.initialTitle = initialTitle
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Color.clear.frame(height: 0).id("app-top")
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if let app {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                RemoteImageView(url: app.logo, maxPixelSize: 200)
+                                    .frame(width: 64, height: 64)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(app.title).font(.title3.weight(.semibold))
+                                    let metaParts = [app.version, app.size, app.developer].filter { !$0.isEmpty }
+                                    if !metaParts.isEmpty {
+                                        Text(metaParts.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    HStack(spacing: 8) {
+                                        if !app.score.isEmpty {
+                                            Label("\(app.score) 分", systemImage: "star.fill")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.orange)
+                                        }
+                                        let followLabel = app.followNum > 0
+                                            ? "\(Formatting.count(app.followNum)) 关注"
+                                            : (!app.followCount.isEmpty ? "\(app.followCount) 关注" : "")
+                                        if !followLabel.isEmpty {
+                                            Text(followLabel)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Button(app.isFollowed ? "已关注" : "关注") {
+                                    Task { await toggleFollow(app) }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .foregroundStyle(app.isFollowed ? Color.primary : Color.white)
+                                .background(
+                                    app.isFollowed ? Color(uiColor: .tertiarySystemFill) : Color.accentColor,
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(
+                                            app.isFollowed
+                                                ? Color(uiColor: .separator).opacity(0.45)
+                                                : Color.white.opacity(0.28),
+                                            lineWidth: 0.8
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isTogglingFollow)
+                            }
+
+                            if !app.screenshots.isEmpty {
+                                let shotPrefix = "appshots-\(transitionSeed)"
+                                let shotMedia = app.screenshots.map { FeedMedia(sourceUrl: $0) }
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 10) {
+                                        ForEach(Array(app.screenshots.enumerated()), id: \.offset) { idx, url in
+                                            Button {
+                                                appState.openMedia(shotMedia, at: idx, sourcePrefix: shotPrefix)
+                                            } label: {
+                                                RemoteImageView(url: url, maxPixelSize: 540)
+                                                    .frame(width: 140, height: 240)
+                                                    .clipped()
+                                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                    .overlay {
+                                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                                                    }
+                                                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                    .applyZoomSource(id: "\(shotPrefix)-\(idx)", in: zoomNamespace, cornerRadius: 14)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !app.description.isEmpty {
+                                Text(FeedHTMLParser.plainText(app.description))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(14)
+                        .c001CardStyle(cornerRadius: 22)
+                        .padding(.horizontal, 12)
+                    }
+
+                    if (!hasLoaded || isLoading) && comments.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                    } else if comments.isEmpty {
+                        ContentUnavailableView("暂无应用评价", systemImage: "bubble.right")
+                            .frame(maxWidth: .infinity, minHeight: 160)
+                    } else {
+                        ForEach(Array(comments.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    if idx >= comments.count - 8 { Task { await loadMore() } }
+                                }
+                        }
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y + geo.contentInsets.top
+            } action: { _, offset in
+                if !showCollapsedNavToolbar && offset > 60 {
+                    showCollapsedNavToolbar = true
+                } else if showCollapsedNavToolbar && offset < 36 {
+                    showCollapsedNavToolbar = false
+                }
+            }
+            .refreshable {
+                await reload()
+            }
+            .scrollClipDisabled()
+            .c001PageBackground()
+            .navigationTitle(app?.title.isEmpty == false ? app!.title : (initialTitle ?? ""))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let app, showCollapsedNavToolbar {
+                    let primaryText = !app.score.isEmpty ? "\(app.score) 分" : (app.version.isEmpty ? app.title : app.version)
+                    let secondaryText = app.followNum > 0
+                        ? "\(Formatting.count(app.followNum)) 关注"
+                        : (!app.downloadCount.isEmpty ? "\(app.downloadCount) 下载" : "应用")
+                    CollapsedNavEntityToolbar(
+                        avatarURL: app.logo,
+                        primaryLine: primaryText,
+                        secondaryLine: secondaryText,
+                        isFollowed: app.isFollowed,
+                        showFollowButton: true,
+                        isDisabled: isTogglingFollow,
+                        fallbackSystemImage: "app.fill",
+                        onTapAvatar: {
+                            withAnimation(.snappy) { proxy.scrollTo("app-top", anchor: .top) }
+                        },
+                        onTapFollow: {
+                            Task { await toggleFollow(app) }
+                        }
+                    )
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    let scopedTitle = app?.title.isEmpty == false ? app!.title : (initialTitle ?? "应用")
+                    let scopedID = (app?.id.isEmpty == false ? app!.id : appID)
+                    Button {
+                        appState.push(.scopedSearch(
+                            context: ScopedSearchContext(
+                                kind: .app,
+                                title: scopedTitle,
+                                pageType: "apk",
+                                pageParam: scopedID
+                            ),
+                            transitionID: nil
+                        ))
+                    } label: {
+                        Label("搜索应用", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("搜索应用")
+
+                    let sortOptions: [(id: String, title: String)] = [
+                        ("lastupdate_desc", "最近回复"),
+                        ("dateline_desc", "最新发布"),
+                        ("popular", "热度排序")
+                    ]
+                    Menu {
+                        ForEach(sortOptions, id: \.id) { opt in
+                            Button {
+                                if sortMode != opt.id {
+                                    sortMode = opt.id
+                                    Task { await reloadComments() }
+                                }
+                            } label: {
+                                HStack {
+                                    Text(opt.title)
+                                    if sortMode == opt.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("排序方式", systemImage: "arrow.up.arrow.down")
+                    }
+                    .accessibilityLabel("排序方式")
+                }
+            }
+            .onAppear {
+                if app == nil, let cached = appState.cachedAppDetail(id: appID) {
+                    app = cached
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: showCollapsedNavToolbar)
+            .task(id: appID) {
+                if app == nil, let cached = appState.cachedAppDetail(id: appID) {
+                    app = cached
+                }
+                await reload()
+            }
+        }
+    }
+
+    private var effectiveCommentAppID: String {
+        if let id = app?.id, !id.isEmpty, id != "0" {
+            return id
+        }
+        return appID
+    }
+
+    private func reload() async {
+        isLoading = true
+        defer {
+            isLoading = false
+            hasLoaded = true
+        }
+        page = 1
+        var loadedApp = try? await API.appDetail(id: appID)
+        if var fetched = loadedApp {
+            if !fetched.isFollowed && (app?.isFollowed == true || appState.isEntityKnownFollowed(kind: "app", keys: [appID, fetched.id, fetched.packageName, fetched.title])) {
+                fetched.isFollowed = true
+            }
+            appState.cacheAppDetail(fetched)
+            loadedApp = appState.cachedAppDetail(id: fetched.id) ?? fetched
+        }
+        let targetCommentID = (loadedApp?.id.isEmpty == false && loadedApp?.id != "0") ? loadedApp!.id : effectiveCommentAppID
+        let loadedComments = (try? await API.appComments(id: targetCommentID, page: 1, listType: sortMode)) ?? []
+        withAnimation(.smooth(duration: 0.24)) {
+            if let loadedApp { app = loadedApp }
+            comments = loadedComments
+        }
+        hasMore = !comments.isEmpty
+    }
+
+    private func reloadComments() async {
+        isLoading = true
+        defer {
+            isLoading = false
+            hasLoaded = true
+        }
+        page = 1
+        hasMore = true
+        let targetID = effectiveCommentAppID
+        do {
+            let fetched = try await API.appComments(id: targetID, page: 1, listType: sortMode)
+            withAnimation(.snappy(duration: 0.22)) {
+                comments = fetched
+            }
+            hasMore = !fetched.isEmpty
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMore() async {
+        guard hasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let next = page + 1
+        let targetID = effectiveCommentAppID
+        if let fetched = try? await API.appComments(id: targetID, page: next, listType: sortMode) {
+            var seen = Set(comments.map(\.id))
+            let unique = fetched.filter { seen.insert($0.id).inserted }
+            comments.append(contentsOf: unique)
+            hasMore = !unique.isEmpty
+            if hasMore { page = next }
+        }
+    }
+
+    private func toggleFollow(_ current: AppItem) async {
+        guard appState.accounts.isLoggedIn else { appState.showLoginSheet = true; return }
+        guard !isTogglingFollow else { return }
+        isTogglingFollow = true
+        defer { isTogglingFollow = false }
+        let next = !current.isFollowed
+        let prevCount = current.followNum
+        let targetID = (!current.id.isEmpty && current.id != "0") ? current.id : appID
+        withAnimation(.snappy(duration: 0.2)) {
+            app?.isFollowed = next
+            if next {
+                app?.followNum += 1
+            } else if (app?.followNum ?? 0) > 0 {
+                app?.followNum -= 1
+            }
+        }
+        do {
+            try await API.followApp(id: targetID, follow: next)
+            if let updated = app {
+                appState.cacheAppDetail(updated, explicitFollowChange: true)
+            }
+            appState.showToast(next ? "已关注应用" : "已取消关注")
+        } catch {
+            let msg = error.localizedDescription
+            if next && (msg.contains("已经关注") || msg.contains("不能重复") || msg.contains("已关注")) {
+                withAnimation(.snappy(duration: 0.2)) {
+                    app?.isFollowed = true
+                    app?.followNum = prevCount
+                }
+                if let updated = app {
+                    appState.cacheAppDetail(updated, explicitFollowChange: true)
+                }
+                appState.showToast("已关注应用")
+            } else if !next && (msg.contains("未关注") || msg.contains("还没有关注")) {
+                withAnimation(.snappy(duration: 0.2)) {
+                    app?.isFollowed = false
+                    app?.followNum = prevCount
+                }
+                if let updated = app {
+                    appState.cacheAppDetail(updated, explicitFollowChange: true)
+                }
+            } else {
+                withAnimation(.snappy(duration: 0.2)) {
+                    app?.isFollowed = !next
+                    app?.followNum = prevCount
+                }
+                _ = await appState.handleAPIError(error)
+            }
+        }
+    }
+}
+
+// MARK: - Dyh (看看号)
+
+public struct DyhDetailView: View {
+    public let dyhID: String
+    public let initialTitle: String?
+
+    @Environment(AppState.self) private var appState
+    @State private var dyh: DyhItem?
+    @State private var rows: [HomeFeedRow] = []
+    @State private var hasLoaded = false
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var isTogglingFollow = false
+    @State private var showCollapsedNavToolbar = false
+    @State private var page = 1
+    @State private var hasMore = true
+
+    public init(dyhID: String, initialTitle: String? = nil) {
+        self.dyhID = dyhID
+        self.initialTitle = initialTitle
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Color.clear.frame(height: 0).id("dyh-top")
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if let dyh {
+                        HStack(spacing: 12) {
+                            RemoteImageView(url: dyh.logo, maxPixelSize: 180)
+                                .frame(width: 56, height: 56)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(dyh.title).font(.headline)
+                                Text(dyh.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Spacer()
+                            Button(dyh.isFollowed ? "已订阅" : "订阅") {
+                                Task { await toggleFollow(dyh) }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .foregroundStyle(dyh.isFollowed ? Color.primary : Color.white)
+                            .background(dyh.isFollowed ? Color(uiColor: .tertiarySystemFill) : Color.accentColor, in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        dyh.isFollowed ? Color(uiColor: .separator).opacity(0.45) : Color.white.opacity(0.28),
+                                        lineWidth: 0.8
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isTogglingFollow)
+                        }
+                        .padding(14)
+                        .c001CardStyle(cornerRadius: 22)
+                        .padding(.horizontal, 12)
+                    }
+
+                    if (!hasLoaded || isLoading) && rows.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else if rows.isEmpty {
+                        ContentUnavailableView("暂无看看号文章", systemImage: "newspaper")
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                    } else {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 { Task { await loadMore() } }
+                                }
+                        }
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y + geo.contentInsets.top
+            } action: { _, offset in
+                if !showCollapsedNavToolbar && offset > 60 {
+                    showCollapsedNavToolbar = true
+                } else if showCollapsedNavToolbar && offset < 36 {
+                    showCollapsedNavToolbar = false
+                }
+            }
+            .refreshable {
+                await reload()
+            }
+            .scrollClipDisabled()
+            .c001PageBackground()
+            .navigationTitle(dyh?.title.isEmpty == false ? dyh!.title : (initialTitle ?? ""))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let dyh, showCollapsedNavToolbar {
+                    CollapsedNavEntityToolbar(
+                        avatarURL: dyh.logo,
+                        primaryLine: "\(Formatting.count(dyh.followNum)) 订阅",
+                        secondaryLine: dyh.likeNum > 0 ? "\(Formatting.count(dyh.likeNum)) 获赞" : "看看号",
+                        isFollowed: dyh.isFollowed,
+                        showFollowButton: true,
+                        isDisabled: isTogglingFollow,
+                        fallbackSystemImage: "newspaper.fill",
+                        onTapAvatar: {
+                            withAnimation(.snappy) { proxy.scrollTo("dyh-top", anchor: .top) }
+                        },
+                        onTapFollow: {
+                            Task { await toggleFollow(dyh) }
+                        }
+                    )
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    let scopedTitle = dyh?.title.isEmpty == false ? dyh!.title : (initialTitle ?? "")
+                    let scopedParam = !scopedTitle.isEmpty ? scopedTitle : dyhID
+                    Button {
+                        appState.push(.scopedSearch(
+                            context: ScopedSearchContext(
+                                kind: .dyh,
+                                title: scopedTitle.isEmpty ? "看看号" : scopedTitle,
+                                pageType: "tag",
+                                pageParam: scopedParam
+                            ),
+                            transitionID: nil
+                        ))
+                    } label: {
+                        Label("搜索看看号", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("搜索看看号")
+                }
+            }
+            .onAppear {
+                if dyh == nil, let cached = appState.cachedDyhDetail(id: dyhID) {
+                    dyh = cached
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: showCollapsedNavToolbar)
+            .task(id: dyhID) {
+                if dyh == nil, let cached = appState.cachedDyhDetail(id: dyhID) {
+                    dyh = cached
+                }
+                await reload()
+            }
+        }
+    }
+
+    private func reload() async {
+        isLoading = true
+        defer {
+            isLoading = false
+            hasLoaded = true
+        }
+        page = 1
+        async let detailTask = try? API.dyhDetail(id: dyhID)
+        async let rowsTask = (try? API.dyhArticles(id: dyhID, page: 1)) ?? []
+        var loadedDyh = await detailTask
+        let loadedRows = await rowsTask
+        if var fetched = loadedDyh {
+            if !fetched.isFollowed && (dyh?.isFollowed == true || appState.isEntityKnownFollowed(kind: "dyh", keys: [dyhID, fetched.id, fetched.title])) {
+                fetched.isFollowed = true
+            }
+            appState.cacheDyhDetail(fetched)
+            loadedDyh = appState.cachedDyhDetail(id: fetched.id) ?? fetched
+        }
+        withAnimation(.smooth(duration: 0.24)) {
+            if let loadedDyh { dyh = loadedDyh }
+            rows = loadedRows
+        }
+        hasMore = !rows.isEmpty
+    }
+
+    private func loadMore() async {
+        guard hasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let next = page + 1
+        if let fetched = try? await API.dyhArticles(id: dyhID, page: next) {
+            var seen = Set(rows.map(\.id))
+            let unique = fetched.filter { seen.insert($0.id).inserted }
+            rows.append(contentsOf: unique)
+            hasMore = !unique.isEmpty
+            if hasMore { page = next }
+        }
+    }
+
+    private func toggleFollow(_ current: DyhItem) async {
+        guard appState.accounts.isLoggedIn else { appState.showLoginSheet = true; return }
+        guard !isTogglingFollow else { return }
+        isTogglingFollow = true
+        defer { isTogglingFollow = false }
+        let next = !current.isFollowed
+        let targetID = (!current.id.isEmpty && current.id != "0") ? current.id : dyhID
+        withAnimation(.snappy(duration: 0.2)) {
+            dyh?.isFollowed = next
+            if next {
+                dyh?.followNum += 1
+            } else if (dyh?.followNum ?? 0) > 0 {
+                dyh?.followNum -= 1
+            }
+        }
+        do {
+            try await API.followDyh(id: targetID, follow: next)
+            if let updated = dyh {
+                appState.cacheDyhDetail(updated, explicitFollowChange: true)
+            }
+            appState.showToast(next ? "已订阅" : "已取消订阅")
+        } catch {
+            let msg = error.localizedDescription
+            if next && (msg.contains("已经关注") || msg.contains("不能重复") || msg.contains("已关注") || msg.contains("已订阅")) {
+                withAnimation(.snappy(duration: 0.2)) {
+                    dyh?.isFollowed = true
+                }
+                if let updated = dyh {
+                    appState.cacheDyhDetail(updated, explicitFollowChange: true)
+                }
+                appState.showToast("已订阅")
+            } else if !next && (msg.contains("未关注") || msg.contains("还没有关注") || msg.contains("未订阅")) {
+                withAnimation(.snappy(duration: 0.2)) {
+                    dyh?.isFollowed = false
+                }
+                if let updated = dyh {
+                    appState.cacheDyhDetail(updated, explicitFollowChange: true)
+                }
+            } else {
+                withAnimation(.snappy(duration: 0.2)) {
+                    dyh?.isFollowed = !next
+                    if next, (dyh?.followNum ?? 0) > 0 {
+                        dyh?.followNum -= 1
+                    } else if !next {
+                        dyh?.followNum += 1
+                    }
+                }
+                _ = await appState.handleAPIError(error)
+            }
+        }
+    }
+}
+
+// MARK: - Collection (收藏夹)
+
+private enum CollectionFilterTab: String, CaseIterable, Identifiable, Hashable {
+    case all = "全部"
+    case feed = "动态"
+    case article = "图文"
+    case question = "提问"
+    case answer = "回答"
+    case video = "视频"
+    case comment = "评论"
+    case rating = "点评"
+    case goods = "好物"
+    case ershou = "二手"
+    case apk = "应用"
+    case discovery = "发现"
+    case coolpic = "酷图"
+
+    var id: String { rawValue }
+
+    var apiType: String {
+        switch self {
+        case .all: return ""
+        case .feed: return "feed"
+        case .article: return "feedArticle"
+        case .question: return "question"
+        case .answer: return "answer"
+        case .video: return "video"
+        case .comment: return "comment"
+        case .rating: return "rating"
+        case .goods: return "goods"
+        case .ershou: return "ershou"
+        case .apk: return "apk"
+        case .discovery: return "discovery"
+        case .coolpic: return "picture"
+        }
+    }
+
+    func matches(_ feed: FeedItem) -> Bool {
+        let fType = feed.feedType.lowercased()
+        switch self {
+        case .all:
+            return true
+        case .article:
+            return feed.kind == .feedArticle || fType == "feedarticle" || feed.feedTypeName.contains("图文")
+        case .question:
+            return (feed.kind == .question || fType == "question" || feed.questionAnswerNum > 0 || feed.feedTypeName.contains("提问"))
+                && feed.kind != .answer && fType != "answer" && !feed.feedTypeName.contains("回答")
+        case .answer:
+            return feed.kind == .answer
+                || fType == "answer"
+                || fType.contains("answer")
+                || feed.feedTypeName.contains("回答")
+                || (!CollectionFilterTab.question.matches(feed)
+                    && (!feed.questionID.isEmpty
+                        || !feed.questionTitle.isEmpty
+                        || feed.extraURL.lowercased().contains("/question/")
+                        || feed.targetURL.lowercased().contains("/question/")
+                        || feed.sourceFeed?.feedType.lowercased() == "question"))
+        case .video:
+            return feed.videoInfo != nil || fType == "video" || feed.feedTypeName.contains("视频")
+        case .comment:
+            return fType == "comment" || fType == "apkcomment" || fType.contains("comment")
+                || (feed.feedTypeName.contains("评论") && !feed.feedTypeName.contains("点评"))
+        case .rating:
+            return feed.ratingInfo != nil || fType == "rating" || fType == "ratingfeed" || fType == "feed_rating"
+                || feed.feedTypeName.contains("点评") || feed.feedTypeName.contains("评分")
+        case .goods:
+            return fType == "goods" || fType == "feedgoods" || feed.feedTypeName.contains("好物")
+        case .ershou:
+            return feed.kind == .ershou || fType == "ershou" || !feed.xianyuURL.isEmpty || feed.feedTypeName.contains("二手")
+        case .apk:
+            return fType == "apk" || fType == "app" || fType == "apkalbum"
+                || feed.feedTypeName.contains("应用") || feed.feedTypeName.contains("游戏")
+        case .discovery:
+            return fType == "discovery" || feed.feedTypeName.contains("发现")
+        case .coolpic:
+            return fType == "picture" || fType == "coolpic" || feed.feedTypeName.contains("酷图")
+        case .feed:
+            return !CollectionFilterTab.article.matches(feed)
+                && !CollectionFilterTab.question.matches(feed)
+                && !CollectionFilterTab.answer.matches(feed)
+                && !CollectionFilterTab.video.matches(feed)
+                && !CollectionFilterTab.comment.matches(feed)
+                && !CollectionFilterTab.rating.matches(feed)
+                && !CollectionFilterTab.goods.matches(feed)
+                && !CollectionFilterTab.ershou.matches(feed)
+                && !CollectionFilterTab.apk.matches(feed)
+                && !CollectionFilterTab.discovery.matches(feed)
+                && !CollectionFilterTab.coolpic.matches(feed)
+        }
+    }
+}
+
+private struct CollectionDynamicTab: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let url: String?
+    let fallbackFilter: CollectionFilterTab?
+}
+
+public struct CollectionDetailView: View {
+    public let collectionID: String
+    public let initialTitle: String?
+
+    @Environment(AppState.self) private var appState
+    @State private var collection: CollectionItem?
+    @State private var serverTabs: [CollectionDynamicTab] = []
+    @State private var rowsByTab: [String: [HomeFeedRow]] = [:]
+    @State private var recentCollectionTabOrder: [String] = []
+    @State private var loadedTabs: Set<String> = []
+    @State private var loadingTabs: Set<String> = []
+    @State private var loadingMoreTabs: Set<String> = []
+    @State private var pageByTab: [String: Int] = [:]
+    @State private var hasMoreByTab: [String: Bool] = [:]
+    @State private var isTogglingFollow = false
+    @State private var headerHeight: CGFloat = 96
+    @State private var stripHeight: CGFloat = 52
+    @State private var scrollOffset: CGFloat = 0
+    @State private var scrollOffsetByTab = TabScrollOffsetStore<String>()
+    @State private var selectedTabID: String = CollectionFilterTab.all.rawValue
+    @State private var scrolledTabID: String? = CollectionFilterTab.all.rawValue
+
+    private static let defaultFallbackTabs: [CollectionDynamicTab] = CollectionFilterTab.allCases.map {
+        CollectionDynamicTab(id: $0.rawValue, title: $0.rawValue, url: nil, fallbackFilter: $0)
+    }
+
+    private var activeTabs: [CollectionDynamicTab] {
+        if isLocalOnlyRoute {
+            return Self.defaultFallbackTabs
+        }
+        return serverTabs.isEmpty ? Self.defaultFallbackTabs : serverTabs
+    }
+
+    private var selectedTabItem: CollectionDynamicTab {
+        activeTabs.first { $0.id == selectedTabID }
+            ?? activeTabs.first
+            ?? CollectionDynamicTab(id: CollectionFilterTab.all.rawValue, title: "全部", url: nil, fallbackFilter: .all)
+    }
+
+    private var allTabID: String {
+        activeTabs.first(where: { $0.fallbackFilter == .all || $0.title == "全部" })?.id ?? CollectionFilterTab.all.rawValue
+    }
+
+    private var rows: [HomeFeedRow] {
+        rowsByTab[allTabID] ?? rowsByTab[CollectionFilterTab.all.rawValue] ?? []
+    }
+
+    private var showCollapsedNavToolbar: Bool {
+        headerHeight > 1 && scrollOffset >= headerHeight * 0.55
+    }
+
+    public init(collectionID: String, initialTitle: String? = nil) {
+        self.collectionID = collectionID
+        self.initialTitle = initialTitle
+    }
+
+    private var isLocalOnlyRoute: Bool {
+        collectionID.hasPrefix("local:")
+    }
+
+    private var effectiveTitle: String {
+        if let colTitle = collection?.title, !colTitle.isEmpty { return colTitle }
+        if let initialTitle, !initialTitle.isEmpty { return initialTitle }
+        if let lf = matchedLocalFolder { return lf.title }
+        return "收藏夹"
+    }
+
+    private var matchedLocalFolder: LocalCollectionFolder? {
+        guard isLocalOnlyRoute else { return nil }
+        let localID = String(collectionID.dropFirst("local:".count))
+        return appState.historyAndFav.folders.first { $0.id == localID }
+    }
+
+    private var matchingLocalEntries: [LocalFavoriteEntry] {
+        guard isLocalOnlyRoute else { return [] }
+        let localFolderID = matchedLocalFolder?.id
+        return appState.historyAndFav.favorites.filter { entry in
+            guard !entry.resolvedIsCloudSynced else { return false }
+            if let localFolderID, entry.resolvedCollectionID == localFolderID {
+                return true
+            }
+            return false
+        }
+    }
+
+    private var cloudFeedIDSet: Set<String> {
+        var ids = Set<String>()
+        for row in rows {
+            if case let .feed(feed) = row, !feed.id.isEmpty {
+                ids.insert(feed.id)
+            }
+        }
+        return ids
+    }
+
+    private var localFeedByID: [String: LocalFavoriteEntry] {
+        var dict: [String: LocalFavoriteEntry] = [:]
+        for entry in matchingLocalEntries where dict[entry.id] == nil {
+            dict[entry.id] = entry
+        }
+        return dict
+    }
+
+    private var localOnlyEntries: [LocalFavoriteEntry] {
+        let local = matchingLocalEntries
+        guard !local.isEmpty else { return [] }
+        let cIDs = cloudFeedIDSet
+        return local.filter { !cIDs.contains($0.id) }
+    }
+
+    private var resolvedCollectionLogoURL: String {
+        if let logo = collection?.logo, !logo.isEmpty { return logo }
+        if !isLocalOnlyRoute {
+            if let cachedLogo = appState.cachedCollectionDetail(id: collectionID)?.logo, !cachedLogo.isEmpty {
+                return cachedLogo
+            }
+            if let cloudCachedLogo = appState.historyAndFav.cachedCloudCollections.first(where: { $0.id == collectionID })?.logo, !cloudCachedLogo.isEmpty {
+                return cloudCachedLogo
+            }
+        }
+        return ""
+    }
+
+    public var body: some View {
+        let localEntries = matchingLocalEntries
+        let localOnly = localEntries.isEmpty ? [] : localOnlyEntries
+        let localMap = localEntries.isEmpty ? [:] : localFeedByID
+        let hasLocalFolder = matchedLocalFolder != nil || !localEntries.isEmpty
+        let hasCloudFolder = !isLocalOnlyRoute && (collection != nil || !rows.isEmpty)
+        let coverURL = resolvedCollectionLogoURL
+        let fallbackIcon = CollectionCoverView.fallbackSymbol(hasLocal: hasLocalFolder, hasCloud: hasCloudFolder)
+        let fallbackColor = CollectionCoverView.fallbackTint(hasCloud: hasCloudFolder)
+
+        let hasHeader = collection != nil || hasLocalFolder
+        let topInsetHeight = (hasHeader ? headerHeight : 0) + max(stripHeight, 52)
+
+        let colTabs = activeTabs
+        let activeColIdx = colTabs.firstIndex(where: { $0.id == selectedTabID }) ?? 0
+        ScrollViewReader { proxy in
+            ZStack(alignment: .top) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(Array(colTabs.enumerated()), id: \.element.id) { tabIdx, tab in
+                            if abs(tabIdx - activeColIdx) > 1 {
+                                Color.clear
+                                    .containerRelativeFrame(.horizontal)
+                                    .frame(maxHeight: .infinity)
+                                    .id(tab.id)
+                            } else {
+                            let isAllTab = (tab.id == allTabID || tab.fallbackFilter == .all || tab.title == "全部")
+                            let isDedicatedLocalTab = isLocalOnlyRoute
+                            let tabHasServerRows = rowsByTab[tab.id] != nil
+                            let tabRows: [HomeFeedRow] = {
+                                if isDedicatedLocalTab {
+                                    return []
+                                }
+                                if let direct = rowsByTab[tab.id] {
+                                    return direct
+                                }
+                                if isAllTab {
+                                    return rows
+                                }
+                                if tab.url == nil, let fallback = tab.fallbackFilter {
+                                    return rows.filter { row in
+                                        switch row {
+                                        case .linkBar, .linkList, .columnTabs, .sectionTitle:
+                                            return false
+                                        case let .feed(feed):
+                                            return fallback.matches(feed)
+                                        case .app:
+                                            return fallback == .apk
+                                        default:
+                                            return false
+                                        }
+                                    }
+                                }
+                                return []
+                            }()
+                            let filteredLocalOnly: [LocalFavoriteEntry] = {
+                                if !isAllTab && !isDedicatedLocalTab {
+                                    return []
+                                }
+                                return localOnly.filter { entry in
+                                    if isAllTab { return true }
+                                    guard let fallback = tab.fallbackFilter else { return false }
+                                    if let snap = entry.feed { return fallback.matches(snap) }
+                                    return fallback == .feed
+                                }
+                            }()
+                            let isTabLoading = loadingTabs.contains(tab.id)
+                            let hasLoadedTab = loadedTabs.contains(tab.id) || (!isAllTab && tab.url == nil && loadedTabs.contains(allTabID))
+
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    Color.clear
+                                        .frame(height: max(0, topInsetHeight))
+                                        .id("col-top-\(tab.id)")
+
+                                    LazyVStack(alignment: .leading, spacing: 10) {
+                                        if (!hasLoadedTab || isTabLoading) && tabRows.isEmpty && filteredLocalOnly.isEmpty {
+                                            ProgressView()
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 48)
+                                        } else if tabRows.isEmpty && filteredLocalOnly.isEmpty {
+                                            ContentUnavailableView(
+                                                isAllTab ? "暂无收藏内容" : "暂无\(tab.title)内容",
+                                                systemImage: "star"
+                                            )
+                                            .frame(maxWidth: .infinity, minHeight: 200)
+                                        } else {
+                                            ForEach(filteredLocalOnly) { entry in
+                                                StoredFeedCardRow(
+                                                    feedID: entry.id,
+                                                    snapshot: entry.feed,
+                                                    fallbackTitle: entry.title,
+                                                    fallbackPreview: entry.preview,
+                                                    fallbackUsername: entry.username,
+                                                    fallbackAvatar: entry.avatar,
+                                                    fallbackDate: entry.savedAt,
+                                                    badgeIsCloud: false,
+                                                    showBothBadges: false,
+                                                    deleteTitle: "取消本机收藏",
+                                                    onDelete: {
+                                                        appState.historyAndFav.removeFavorite(id: entry.id)
+                                                    }
+                                                )
+                                            }
+
+                                            ForEach(Array(tabRows.enumerated()), id: \.element.id) { idx, row in
+                                                Group {
+                                                    if case let .feed(feed) = row {
+                                                        let alsoInLocal = localMap[feed.id] != nil || appState.historyAndFav.isLocallyFavorited(id: feed.id)
+                                                        FeedRowView(
+                                                            feed: feed,
+                                                            originBadgeIsCloud: true,
+                                                            showBothOriginBadges: alsoInLocal,
+                                                            contextDeleteTitle: alsoInLocal ? "取消本机收藏" : nil,
+                                                            onContextDelete: alsoInLocal ? {
+                                                                appState.historyAndFav.removeFavorite(id: feed.id)
+                                                            } : nil
+                                                        )
+                                                    } else {
+                                                        HomeRowRenderer(row: row)
+                                                    }
+                                                }
+                                                .onAppear {
+                                                    ImagePipeline.shared.preheatRows(tabRows, from: idx)
+                                                    if idx >= tabRows.count - 8 {
+                                                        let loadTabItem = tabHasServerRows ? tab : (activeTabs.first(where: { $0.id == allTabID }) ?? tab)
+                                                        Task { await loadMore(for: loadTabItem) }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(.bottom, 16)
+                                }
+                            }
+                            .scrollEdgeEffectStyle(.soft, for: .top)
+                            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                                geo.contentOffset.y + geo.contentInsets.top
+                            } action: { _, newOffset in
+                                guard tab.id == selectedTabID else { return }
+                                scrollOffsetByTab[tab.id] = newOffset
+                                let collapseBoundary = headerHeight + 24
+                                if newOffset <= collapseBoundary || scrollOffset <= collapseBoundary {
+                                    if abs(newOffset - scrollOffset) > 0.5 || (newOffset <= 0 && scrollOffset > 0) {
+                                        scrollOffset = newOffset
+                                    }
+                                }
+                            }
+                            .refreshable {
+                                if isAllTab {
+                                    await reload()
+                                } else {
+                                    await loadTab(tab, force: true)
+                                }
+                            }
+                            .containerRelativeFrame(.horizontal)
+                            .frame(maxHeight: .infinity)
+                            .id(tab.id)
+                            }
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $scrolledTabID)
+                .scrollClipDisabled()
+
+                PinnedEntityHeaderOverlay(
+                    scrollOffset: scrollOffset,
+                    hasHeader: hasHeader,
+                    headerHeight: $headerHeight,
+                    stripHeight: $stripHeight
+                ) {
+                    if let collection {
+                        HStack(spacing: 12) {
+                            CollectionCoverView(
+                                logoURL: coverURL,
+                                hasLocal: hasLocalFolder,
+                                hasCloud: true,
+                                size: 56,
+                                cornerRadius: 12
+                            )
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(collection.title).font(.headline)
+                                    if hasLocalFolder {
+                                        SourceOriginBadge(isCloud: false)
+                                    }
+                                    SourceOriginBadge(isCloud: true)
+                                }
+                                let cloudCount = max(collection.itemNum, cloudFeedIDSet.count)
+                                let statText = hasLocalFolder
+                                    ? "本地 \(localEntries.count) 条 · 云端 \(cloudCount) 项 · \(Formatting.count(collection.followNum)) 关注"
+                                    : "\(cloudCount) 项 · \(Formatting.count(collection.followNum)) 关注"
+                                Text(statText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(collection.isFollowed ? "已关注" : "关注") {
+                                Task { await toggleFollow(collection) }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .foregroundStyle(collection.isFollowed ? Color.primary : Color.white)
+                            .background(collection.isFollowed ? Color(uiColor: .tertiarySystemFill) : Color.accentColor, in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        collection.isFollowed ? Color(uiColor: .separator).opacity(0.45) : Color.white.opacity(0.28),
+                                        lineWidth: 0.8
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isTogglingFollow)
+                        }
+                        .padding(14)
+                        .c001CardStyle(cornerRadius: 22)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                    } else if hasLocalFolder {
+                        HStack(spacing: 12) {
+                            CollectionCoverView(
+                                logoURL: coverURL,
+                                hasLocal: true,
+                                hasCloud: hasCloudFolder,
+                                size: 56,
+                                cornerRadius: 12
+                            )
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(effectiveTitle).font(.headline)
+                                    SourceOriginBadge(isCloud: false)
+                                    if hasCloudFolder {
+                                        SourceOriginBadge(isCloud: true)
+                                    }
+                                }
+                                Text("本地 \(localEntries.count) 条收藏")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .c001CardStyle(cornerRadius: 22)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                    }
+                                } tabStrip: {
+                    FloatingTabStrip(
+                        items: activeTabs,
+                        selection: selectedTabItem,
+                        titleProvider: \.title,
+                        onSelect: { selectedTabID = $0.id },
+                        onReselect: { current in
+                            withAnimation(.snappy) {
+                                proxy.scrollTo("col-top-\(current.id)", anchor: .top)
+                            }
+                        }
+                    )
+                }
+            }
+            .onChange(of: scrolledTabID) { _, next in
+                if let next, next != selectedTabID {
+                    selectedTabID = next
+                    scrollOffset = scrollOffsetByTab[next]
+                }
+            }
+            .onChange(of: selectedTabID) { _, next in
+                if scrolledTabID != next {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        scrolledTabID = next
+                    }
+                }
+                scrollOffset = scrollOffsetByTab[next]
+                if let targetTab = activeTabs.first(where: { $0.id == next }),
+                   targetTab.id != allTabID,
+                   !loadedTabs.contains(targetTab.id),
+                   !loadingTabs.contains(targetTab.id) {
+                    Task { await loadTab(targetTab, force: false) }
+                }
+            }
+            .c001PageBackground()
+            .navigationTitle(effectiveTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if showCollapsedNavToolbar {
+                    if let collection {
+                        CollapsedNavEntityToolbar(
+                            avatarURL: coverURL,
+                            primaryLine: "\(max(collection.itemNum, cloudFeedIDSet.count) + localOnly.count) 项内容",
+                            secondaryLine: "\(Formatting.count(collection.followNum)) 关注",
+                            isFollowed: collection.isFollowed,
+                            showFollowButton: true,
+                            isDisabled: isTogglingFollow,
+                            fallbackSystemImage: fallbackIcon,
+                            fallbackTint: fallbackColor,
+                            onTapAvatar: {
+                                withAnimation(.snappy) { proxy.scrollTo("col-top-\(selectedTabID)", anchor: .top) }
+                            },
+                            onTapFollow: {
+                                Task { await toggleFollow(collection) }
+                            }
+                        )
+                    } else if hasLocalFolder {
+                        CollapsedNavEntityToolbar(
+                            avatarURL: coverURL,
+                            primaryLine: "\(localEntries.count) 条本机收藏",
+                            secondaryLine: effectiveTitle,
+                            isFollowed: false,
+                            showFollowButton: false,
+                            isDisabled: false,
+                            fallbackSystemImage: fallbackIcon,
+                            fallbackTint: fallbackColor,
+                            onTapAvatar: {
+                                withAnimation(.snappy) { proxy.scrollTo("col-top-\(selectedTabID)", anchor: .top) }
+                            },
+                            onTapFollow: {}
+                        )
+                    }
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: showCollapsedNavToolbar)
+            .onAppear {
+                if !isLocalOnlyRoute, collection == nil, let cached = appState.cachedCollectionDetail(id: collectionID) {
+                    collection = cached
+                }
+            }
+            .task(id: collectionID) {
+                if !isLocalOnlyRoute, collection == nil, let cached = appState.cachedCollectionDetail(id: collectionID) {
+                    collection = cached
+                }
+                await reload()
+            }
+        }
+    }
+
+    private static func filterTab(forSectionTitle rawTitle: String) -> CollectionFilterTab? {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.replacingOccurrences(of: #"[\(（]\d+[\)）]$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = CollectionFilterTab(rawValue: title) {
+            return exact
+        }
+        if title.contains("全部") { return .all }
+        if title.contains("图文") || title.contains("文章") || title.contains("评测") { return .article }
+        if title.contains("回答") { return .answer }
+        if title.contains("提问") || title.contains("问答") { return .question }
+        if title.contains("视频") { return .video }
+        if title.contains("点评") || title.contains("评分") { return .rating }
+        if title.contains("评论") { return .comment }
+        if title.contains("应用") || title.contains("游戏") || title.contains("软件") { return .apk }
+        if title.contains("发现") { return .discovery }
+        if title.contains("好物") { return .goods }
+        if title.contains("二手") || title.contains("闲置") { return .ershou }
+        if title.contains("酷图") || title.contains("壁纸") { return .coolpic }
+        if title.contains("动态") || title.contains("帖子") { return .feed }
+        return nil
+    }
+
+    private static func stripCategoryBars(from items: [HomeFeedRow]) -> [HomeFeedRow] {
+        var seenIDs = Set<String>()
+        return items.filter { row in
+            switch row {
+            case .linkBar, .linkList, .columnTabs, .sectionTitle:
+                return false
+            default:
+                return seenIDs.insert(row.id).inserted
+            }
+        }
+    }
+
+    private func captureServerTabs(from items: [HomeFeedRow]) {
+        var discovered: [CollectionDynamicTab] = []
+        var seenTitles = Set<String>()
+        var seenIDs = Set<String>()
+        for row in items {
+            let sections: [HomeSection]
+            switch row {
+            case let .linkBar(_, s), let .linkList(_, s), let .columnTabs(_, s):
+                sections = s
+            default:
+                continue
+            }
+            for sec in sections {
+                let title = sec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = sec.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty, seenTitles.insert(title).inserted else { continue }
+                let fallback = Self.filterTab(forSectionTitle: title)
+                let isAllCandidate = (fallback == .all || title == "全部" || title.hasPrefix("全部(") || title.hasPrefix("全部（"))
+                let candidateID = isAllCandidate ? CollectionFilterTab.all.rawValue : "srv-\(title)-\(url)"
+                let tabID = seenIDs.insert(candidateID).inserted ? candidateID : "srv-\(discovered.count)-\(title)"
+                seenIDs.insert(tabID)
+                discovered.append(CollectionDynamicTab(id: tabID, title: title, url: url.isEmpty ? nil : url, fallbackFilter: fallback))
+            }
+        }
+        if !discovered.isEmpty {
+            if !discovered.contains(where: { $0.fallbackFilter == .all || $0.id == CollectionFilterTab.all.rawValue }) {
+                discovered.insert(CollectionDynamicTab(id: CollectionFilterTab.all.rawValue, title: "全部", url: nil, fallbackFilter: .all), at: 0)
+            }
+            serverTabs = discovered
+            if !discovered.contains(where: { $0.id == selectedTabID }), let firstID = discovered.first?.id {
+                selectedTabID = firstID
+                scrolledTabID = firstID
+            }
+        }
+    }
+
+    private func reload() async {
+        if isLocalOnlyRoute {
+            for t in activeTabs {
+                loadedTabs.insert(t.id)
+                hasMoreByTab[t.id] = false
+            }
+            return
+        }
+        let targetAllID = allTabID
+        loadingTabs.insert(targetAllID)
+        defer {
+            loadingTabs.remove(targetAllID)
+            loadedTabs.insert(targetAllID)
+        }
+        pageByTab[targetAllID] = 1
+        async let detailTask = try? API.collectionDetail(id: collectionID)
+        async let itemsTask = (try? API.collectionItems(id: collectionID, page: 1)) ?? []
+        var loadedCol = await detailTask
+        let loadedItems = await itemsTask
+        captureServerTabs(from: loadedItems)
+        let resolvedAllID = allTabID
+        let cleanItems = Self.stripCategoryBars(from: loadedItems)
+        if var fetched = loadedCol {
+            if !fetched.isFollowed && (collection?.isFollowed == true || appState.isEntityKnownFollowed(kind: "collection", keys: [collectionID, fetched.id, fetched.title])) {
+                fetched.isFollowed = true
+            }
+            appState.cacheCollectionDetail(fetched)
+            loadedCol = appState.cachedCollectionDetail(id: fetched.id) ?? fetched
+        }
+        withAnimation(.smooth(duration: 0.24)) {
+            if let loadedCol { collection = loadedCol }
+            rowsByTab[resolvedAllID] = cleanItems
+        }
+        hasMoreByTab[resolvedAllID] = !cleanItems.isEmpty
+        loadedTabs.insert(resolvedAllID)
+        if let currentTab = activeTabs.first(where: { $0.id == selectedTabID }),
+           currentTab.id != resolvedAllID,
+           currentTab.url != nil {
+            await loadTab(currentTab, force: true)
+        }
+    }
+
+    private func touchCollectionTab(_ id: String) {
+        recentCollectionTabOrder.removeAll { $0 == id }
+        recentCollectionTabOrder.append(id)
+        while recentCollectionTabOrder.count > 5 {
+            let evicted = recentCollectionTabOrder.removeFirst()
+            guard evicted != id, evicted != selectedTabID, evicted != allTabID else { continue }
+            rowsByTab.removeValue(forKey: evicted)
+            loadedTabs.remove(evicted)
+            pageByTab.removeValue(forKey: evicted)
+            hasMoreByTab.removeValue(forKey: evicted)
+        }
+    }
+
+    private func loadTab(_ targetTab: CollectionDynamicTab, force: Bool) async {
+        touchCollectionTab(targetTab.id)
+        guard !isLocalOnlyRoute else {
+            loadedTabs.insert(targetTab.id)
+            hasMoreByTab[targetTab.id] = false
+            return
+        }
+        if targetTab.id == allTabID {
+            await reload()
+            return
+        }
+        guard let tabURL = targetTab.url, !tabURL.isEmpty else {
+            loadedTabs.insert(targetTab.id)
+            return
+        }
+        if !force && (loadedTabs.contains(targetTab.id) || loadingTabs.contains(targetTab.id)) { return }
+        loadingTabs.insert(targetTab.id)
+        defer {
+            loadingTabs.remove(targetTab.id)
+            loadedTabs.insert(targetTab.id)
+        }
+        pageByTab[targetTab.id] = 1
+        let fetched = (try? await API.linkFeed(link: tabURL, page: 1)) ?? []
+        let clean = Self.stripCategoryBars(from: fetched)
+        withAnimation(.smooth(duration: 0.24)) {
+            rowsByTab[targetTab.id] = clean
+        }
+        hasMoreByTab[targetTab.id] = !clean.isEmpty
+    }
+
+    private func loadMore(for targetTab: CollectionDynamicTab) async {
+        guard !isLocalOnlyRoute,
+              hasMoreByTab[targetTab.id] != false,
+              !loadingTabs.contains(targetTab.id),
+              !loadingMoreTabs.contains(targetTab.id) else { return }
+        loadingMoreTabs.insert(targetTab.id)
+        defer { loadingMoreTabs.remove(targetTab.id) }
+        let next = (pageByTab[targetTab.id] ?? 1) + 1
+        let fetched: [HomeFeedRow]?
+        if targetTab.id == allTabID {
+            fetched = try? await API.collectionItems(id: collectionID, page: next)
+        } else if let tabURL = targetTab.url, !tabURL.isEmpty {
+            fetched = try? await API.linkFeed(link: tabURL, page: next)
+        } else {
+            fetched = nil
+        }
+        if let fetched {
+            let clean = Self.stripCategoryBars(from: fetched)
+            let current = rowsByTab[targetTab.id] ?? []
+            var seen = Set(current.map(\.id))
+            let unique = clean.filter { seen.insert($0.id).inserted }
+            rowsByTab[targetTab.id] = current + unique
+            hasMoreByTab[targetTab.id] = !unique.isEmpty
+            if unique.isEmpty {
+                appState.showToast("没有更多内容了")
+            } else {
+                pageByTab[targetTab.id] = next
+            }
+        }
+    }
+
+    private func toggleFollow(_ current: CollectionItem) async {
+        guard appState.accounts.isLoggedIn else { appState.showLoginSheet = true; return }
+        guard !isTogglingFollow else { return }
+        isTogglingFollow = true
+        defer { isTogglingFollow = false }
+        let next = !current.isFollowed
+        let prevCount = current.followNum
+        collection?.isFollowed = next
+        if next {
+            collection?.followNum += 1
+        } else if (collection?.followNum ?? 0) > 0 {
+            collection?.followNum -= 1
+        }
+        do {
+            try await API.followCollection(id: collectionID, follow: next)
+            if let updated = collection {
+                appState.cacheCollectionDetail(updated, explicitFollowChange: true)
+            }
+            appState.showToast(next ? "已关注收藏夹" : "已取消关注")
+        } catch {
+            let msg = error.localizedDescription
+            if next && (msg.contains("已经关注") || msg.contains("不能重复") || msg.contains("已关注")) {
+                collection?.isFollowed = true
+                collection?.followNum = prevCount
+                if let updated = collection {
+                    appState.cacheCollectionDetail(updated, explicitFollowChange: true)
+                }
+                appState.showToast("已关注收藏夹")
+            } else if !next && (msg.contains("未关注") || msg.contains("还没有关注")) {
+                collection?.isFollowed = false
+                collection?.followNum = prevCount
+                if let updated = collection {
+                    appState.cacheCollectionDetail(updated, explicitFollowChange: true)
+                }
+            } else {
+                collection?.isFollowed = !next
+                collection?.followNum = prevCount
+                _ = await appState.handleAPIError(error)
+            }
+        }
+    }
+}
+
+// MARK: - Album Detail (应用集详情)
+
+public struct AlbumDetailView: View {
+    public let albumID: String
+    public let initialTitle: String?
+
+    @Environment(AppState.self) private var appState
+    @State private var album: AlbumItem?
+    @State private var apps: [AppItem] = []
+    @State private var feedRows: [HomeFeedRow] = []
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var hasMore = true
+    @State private var currentPage = 1
+    @State private var isTogglingFollow = false
+
+    public init(albumID: String, initialTitle: String? = nil) {
+        self.albumID = albumID
+        self.initialTitle = initialTitle
+    }
+
+    public var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if let album {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            if !album.cover.isEmpty {
+                                RemoteImageView(url: album.cover, maxPixelSize: 200)
+                                    .frame(width: 60, height: 60)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            } else {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.14))
+                                    .frame(width: 60, height: 60)
+                                    .overlay {
+                                        Image(systemName: "square.stack.3d.up.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(album.title.isEmpty ? (initialTitle ?? "应用集") : album.title)
+                                    .font(.headline)
+                                Text("\(max(album.apkNum, apps.count)) 款应用 · \(Formatting.count(album.followNum)) 订阅")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(album.isFollowed ? "已订阅" : "订阅") {
+                                Task { await toggleFollow(album) }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .foregroundStyle(album.isFollowed ? Color.primary : Color.white)
+                            .background(album.isFollowed ? Color(uiColor: .tertiarySystemFill) : Color.accentColor, in: Capsule())
+                            .buttonStyle(.plain)
+                            .disabled(isTogglingFollow)
+                        }
+
+                        if !album.intro.isEmpty {
+                            Text(album.intro)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(14)
+                    .c001CardStyle(cornerRadius: 22)
+                    .padding(.horizontal, 12)
+                }
+
+                if isLoading && apps.isEmpty && feedRows.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                } else {
+                    if !apps.isEmpty {
+                        Text("收录应用")
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                        ForEach(apps) { app in
+                            AppRowView(app: app)
+                        }
+                    }
+
+                    if !feedRows.isEmpty {
+                        Text("相关动态")
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                        ForEach(Array(feedRows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(feedRows, from: idx)
+                                    if idx >= feedRows.count - 8 {
+                                        Task { await loadMore() }
+                                    }
+                                }
+                        }
+                    }
+
+                    if apps.isEmpty && feedRows.isEmpty {
+                        ContentUnavailableView("暂无应用集内容", systemImage: "square.stack.3d.up")
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                    }
+                }
+            }
+            .padding(.vertical, 10)
+        }
+        .refreshable {
+            await loadInitial()
+        }
+        .c001PageBackground()
+        .navigationTitle(album?.title.isEmpty == false ? album!.title : (initialTitle ?? "应用集"))
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: albumID) {
+            await loadInitial()
+        }
+    }
+
+    private func loadInitial() async {
+        isLoading = true
+        defer { isLoading = false }
+        currentPage = 1
+        do {
+            async let detailTask = API.albumDetail(id: albumID)
+            async let feedsTask = (try? API.albumFeedList(id: albumID, page: 1)) ?? []
+            let (detail, feeds) = try await (detailTask, feedsTask)
+            album = detail.album
+            apps = detail.apps
+            feedRows = feeds
+            hasMore = !feeds.isEmpty
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMore() async {
+        guard !isLoading, !isLoadingMore, hasMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let next = currentPage + 1
+        if let fetched = try? await API.albumFeedList(id: albumID, page: next) {
+            var seen = Set(feedRows.map(\.id))
+            let unique = fetched.filter { seen.insert($0.id).inserted }
+            feedRows.append(contentsOf: unique)
+            if unique.isEmpty { hasMore = false } else { currentPage = next }
+        }
+    }
+
+    private func toggleFollow(_ current: AlbumItem) async {
+        guard appState.accounts.isLoggedIn else { appState.showLoginSheet = true; return }
+        guard !isTogglingFollow else { return }
+        isTogglingFollow = true
+        defer { isTogglingFollow = false }
+        let next = !current.isFollowed
+        album?.isFollowed = next
+        if next {
+            album?.followNum += 1
+        } else if (album?.followNum ?? 0) > 0 {
+            album?.followNum -= 1
+        }
+        do {
+            try await API.followAlbum(id: albumID, follow: next)
+        } catch {
+            album?.isFollowed = current.isFollowed
+            album?.followNum = current.followNum
+            _ = await appState.handleAPIError(error)
+        }
+    }
+}
+
+// MARK: - Event Detail
+
+public struct EventDetailView: View {
+    public let eventID: String
+    public let initialEvent: EventItem?
+
+    @Environment(AppState.self) private var appState
+    @Environment(\.zoomNamespace) private var zoomNamespace
+    @State private var transitionSeed = UUID().uuidString
+    @State private var event: EventItem?
+    @State private var rows: [HomeFeedRow] = []
+    @State private var hasLoaded = false
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var page = 1
+    @State private var hasMore = true
+    @State private var coverRatio: CGFloat?
+
+    public init(eventID: String, initialEvent: EventItem? = nil) {
+        self.eventID = eventID
+        self.initialEvent = initialEvent
+        self._event = State(initialValue: initialEvent)
+    }
+
+    public var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if let event {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !event.cover.isEmpty {
+                            let coverPrefix = "event-cover-\(transitionSeed)"
+                            let coverMedia = FeedMedia(sourceUrl: event.cover)
+                            let resolvedRatio = max(0.55, min(coverRatio ?? MediaGridView.inferredAspectRatio(from: event.cover) ?? 1.85, 2.8))
+                            RemoteImageView(url: event.cover, maxPixelSize: 1200, contentMode: .fit) { size in
+                                guard size.width > 0, size.height > 0 else { return }
+                                let r = size.width / size.height
+                                if abs((coverRatio ?? 0) - r) > 0.01 {
+                                    coverRatio = r
+                                }
+                            }
+                            .aspectRatio(resolvedRatio, contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: 340)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .applyZoomSource(id: "\(coverPrefix)-0", in: zoomNamespace, cornerRadius: 16)
+                            .onTapGesture {
+                                appState.openMedia([coverMedia], at: 0, sourcePrefix: coverPrefix)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            if !event.title.isEmpty {
+                                Text(event.title)
+                                    .font(.title3.weight(.bold))
+                            }
+                            Spacer()
+                            if !event.statusText.isEmpty {
+                                Text(event.statusText)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+
+                        let meta = [
+                            event.startTimeText,
+                            event.joinNum > 0 ? "\(Formatting.count(event.joinNum)) 人参与" : ""
+                        ].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !meta.isEmpty {
+                            Text(meta)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if !event.description.isEmpty {
+                            RichTextView(
+                                html: event.description,
+                                fontSize: 15 * appState.settings.fontScale,
+                                showEmoji: appState.settings.showEmoji
+                            ) { link in
+                                appState.openRawLink(link)
+                            }
+                        }
+
+                        if let webURL = resolvedWebURL(from: event) {
+                            Button {
+                                appState.push(.web(url: webURL))
+                            } label: {
+                                Label("在应用内查看完整活动页", systemImage: "safari")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .glassEffect(.regular.interactive(), in: .capsule)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(14)
+                    .c001CardStyle(cornerRadius: 20)
+                    .padding(.horizontal, 12)
+                }
+
+                if (!hasLoaded || isLoading) && rows.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                } else if rows.isEmpty && event == nil {
+                    ContentUnavailableView("暂无活动内容", systemImage: "calendar.badge.exclamationmark")
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                } else if !rows.isEmpty {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                        HomeRowRenderer(row: row)
+                            .onAppear {
+                                ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 { Task { await loadMore() } }
+                            }
+                    }
+                } else {
+                    ContentUnavailableView("暂无更多活动动态", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .refreshable {
+            await reload()
+        }
+        .scrollClipDisabled()
+        .c001PageBackground()
+        .navigationTitle(event?.title.isEmpty == false ? event!.title : "活动详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: eventID) {
+            await reload()
+        }
+    }
+
+    private func resolvedWebURL(from event: EventItem) -> URL? {
+        if let direct = URL(string: event.url), direct.scheme == "http" || direct.scheme == "https" {
+            return direct
+        }
+        if !event.id.isEmpty, event.id.allSatisfy(\.isNumber) {
+            return URL(string: "https://www.coolapk.com/event/\(event.id)")
+        }
+        return nil
+    }
+
+    private func reload() async {
+        isLoading = true
+        defer {
+            isLoading = false
+            hasLoaded = true
+        }
+        page = 1
+        async let detailTask = try? API.eventDetail(id: eventID)
+        async let feedsTask = (try? API.eventFeeds(id: eventID, page: 1)) ?? []
+        if let fetched = await detailTask, (!fetched.title.isEmpty || !fetched.description.isEmpty || !fetched.cover.isEmpty) {
+            event = fetched
+        }
+        rows = await feedsTask
+        hasMore = !rows.isEmpty
+    }
+
+    private func loadMore() async {
+        guard hasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let next = page + 1
+        if let fetched = try? await API.eventFeeds(id: eventID, page: next) {
+            var seen = Set(rows.map(\.id))
+            let unique = fetched.filter { seen.insert($0.id).inserted }
+            rows.append(contentsOf: unique)
+            hasMore = !unique.isEmpty
+            if hasMore { page = next }
+        }
+    }
+}
+
+// MARK: - Generic Page / CoolPic / InAppWebView
+
+public struct PageFeedView: View {
+    public let link: String
+    public let title: String
+
+    @Environment(AppState.self) private var appState
+    @State private var subTabs: [HomeSection] = []
+    @State private var selectedTabID: String = ""
+    @State private var scrolledTabID: String?
+    @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
+    @State private var selectedSortIDByTab: [String: String] = [:]
+    @State private var rowsByTab: [String: [HomeFeedRow]] = [:]
+    @State private var loadedTabs: Set<String> = []
+    @State private var loadingTabs: Set<String> = []
+    @State private var loadingMoreTabs: Set<String> = []
+    @State private var pageByTab: [String: Int] = [:]
+    @State private var hasMoreByTab: [String: Bool] = [:]
+    @State private var hasInitialized = false
+    @State private var didResolveInitialLayout = false
+
+    public init(link: String, title: String) {
+        self.link = link
+        self.title = title
+    }
+
+    private var activeTab: HomeSection {
+        subTabs.first { $0.id == selectedTabID }
+            ?? subTabs.first
+            ?? HomeSection(id: link, title: title, subtitle: "", url: link, style: "")
+    }
+
+    private var activeTabKey: String {
+        subTabs.isEmpty ? link : activeTab.id
+    }
+
+    private var currentSortOptions: [HomeSection] {
+        sortOptionsByTab[activeTabKey] ?? []
+    }
+
+    private func selectedSortOption(for tabID: String) -> HomeSection? {
+        let options = sortOptionsByTab[tabID] ?? []
+        guard !options.isEmpty else { return nil }
+        if let chosenID = selectedSortIDByTab[tabID],
+           let matched = options.first(where: { $0.id == chosenID }) {
+            return matched
+        }
+        return options.first
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if !didResolveInitialLayout && subTabs.isEmpty && (rowsByTab[link]?.isEmpty ?? true) {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if subTabs.isEmpty {
+                    singlePageScrollView(tabID: link, tabURL: link)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 0) {
+                            ForEach(subTabs) { item in
+                                singlePageScrollView(tabID: item.id, tabURL: item.url)
+                                    .containerRelativeFrame(.horizontal)
+                                    .frame(maxHeight: .infinity)
+                                    .id(item.id)
+                            }
+                        }
+                        .scrollTargetLayout()
+                    }
+                    .scrollTargetBehavior(.paging)
+                    .scrollPosition(id: $scrolledTabID)
+                    .safeAreaBar(edge: .top, spacing: 0) {
+                        FloatingTabStrip(
+                            items: subTabs,
+                            selection: activeTab,
+                            titleProvider: \.title,
+                            onSelect: { item in
+                                selectedTabID = item.id
+                            },
+                            onReselect: { item in
+                                withAnimation(.snappy) {
+                                    proxy.scrollTo("page-top-\(item.id)", anchor: .top)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            .scrollClipDisabled()
+            .c001PageBackground()
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        appState.push(.scopedSearch(
+                            context: .board(link: link, title: title),
+                            transitionID: nil
+                        ))
+                    } label: {
+                        Label("搜索板块", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("搜索板块")
+
+                    if !currentSortOptions.isEmpty {
+                        let tabID = activeTabKey
+                        let tabURL = subTabs.isEmpty ? link : activeTab.url
+                        let options = currentSortOptions
+                        let selectedID = selectedSortOption(for: tabID)?.id ?? options[0].id
+                        Menu {
+                            ForEach(options) { opt in
+                                Button {
+                                    selectedSortIDByTab[tabID] = opt.id
+                                    Task { await loadSubTab(tabID: tabID, url: tabURL, force: true) }
+                                } label: {
+                                    HStack {
+                                        Text(opt.title)
+                                        if opt.id == selectedID {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("排序方式", systemImage: "arrow.up.arrow.down")
+                        }
+                        .accessibilityLabel("排序方式")
+                    }
+                }
+            }
+            .animation(.snappy(duration: 0.24), value: !currentSortOptions.isEmpty)
+            .onChange(of: scrolledTabID) { _, newValue in
+                if let newValue, newValue != selectedTabID {
+                    selectedTabID = newValue
+                }
+            }
+            .onChange(of: selectedTabID) { _, newID in
+                if !newID.isEmpty {
+                    appState.pageTabSelections["page-\(link)"] = newID
+                }
+                if scrolledTabID != newID {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        scrolledTabID = newID
+                    }
+                }
+                if didResolveInitialLayout,
+                   let tab = subTabs.first(where: { $0.id == newID }) {
+                    Task { await loadSubTab(tabID: tab.id, url: tab.url, force: false) }
+                }
+            }
+            .task(id: link) {
+                guard !hasInitialized || (subTabs.isEmpty && (rowsByTab[link]?.isEmpty ?? true)) else { return }
+                hasInitialized = true
+                await loadInitial()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func singlePageScrollView(tabID: String, tabURL: String) -> some View {
+        let rows = rowsByTab[tabID] ?? []
+        let hasLoaded = loadedTabs.contains(tabID)
+        let isLoadingTab = loadingTabs.contains(tabID)
+
+        if (!hasLoaded || isLoadingTab) && rows.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if rows.isEmpty {
+            ContentUnavailableView("暂无内容", systemImage: "tray")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("page-top-\(tabID)")
+                    LazyVStack(spacing: 10) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 { Task { await loadMore(tabID: tabID, url: tabURL) } }
+                                }
+                        }
+                    }
+                    .padding(.bottom, 16)
+                }
+            }
+            .refreshable {
+                if subTabs.isEmpty || tabURL == link {
+                    await loadInitial()
+                } else {
+                    await loadSubTab(tabID: tabID, url: tabURL, force: true)
+                }
+            }
+            .scrollEdgeEffectStyle(.soft, for: .top)
+        }
+    }
+
+    private func applySortExtraction(_ rawRows: [HomeFeedRow], for tabID: String) -> [HomeFeedRow] {
+        let extracted = SortBarExtractor.extract(from: rawRows)
+        if !extracted.options.isEmpty {
+            sortOptionsByTab[tabID] = extracted.options
+            if selectedSortIDByTab[tabID] == nil,
+               !extracted.selectedTitle.isEmpty,
+               let matched = extracted.options.first(where: { $0.title == extracted.selectedTitle }) {
+                selectedSortIDByTab[tabID] = matched.id
+            }
+        }
+        return filterNonTabRows(extracted.filteredRows)
+    }
+
+    private func loadInitial() async {
+        loadingTabs.insert(link)
+        defer {
+            loadingTabs.remove(link)
+            didResolveInitialLayout = true
+        }
+        do {
+            let initial: [HomeFeedRow]
+            let isHistoryLink = link.contains("recentHistory") || link.contains("hitHistory")
+            if isHistoryLink && !appState.settings.enableCloudHistoryLoad {
+                initial = appState.historyAndFav.history.compactMap { entry in
+                    entry.feed.map { HomeFeedRow.feed($0) }
+                }
+            } else if link == "/main/headline" {
+                initial = try await API.headlineFeed(page: 1)
+            } else {
+                initial = try await API.linkFeed(link: link, page: 1)
+            }
+            loadedTabs.insert(link)
+            let extractedTabs = extractSubTabs(from: initial)
+            if !extractedTabs.isEmpty {
+                let initialSortResult = SortBarExtractor.extract(from: initial)
+                let contentOnly = filterNonTabRows(initialSortResult.filteredRows)
+                var resolvedTabs = extractedTabs
+                let preferredSavedID = appState.pageTabSelections["page-\(link)"]
+                if !contentOnly.isEmpty {
+                    let existingIdx = resolvedTabs.firstIndex { tab in
+                        normalizedComparisonKey(tab.url) == normalizedComparisonKey(link)
+                    }
+                    if let existingIdx {
+                        let firstTab = resolvedTabs[existingIdx]
+                        subTabs = resolvedTabs
+                        if !initialSortResult.options.isEmpty {
+                            sortOptionsByTab[firstTab.id] = initialSortResult.options
+                            if selectedSortIDByTab[firstTab.id] == nil,
+                               !initialSortResult.selectedTitle.isEmpty,
+                               let matched = initialSortResult.options.first(where: { $0.title == initialSortResult.selectedTitle }) {
+                                selectedSortIDByTab[firstTab.id] = matched.id
+                            }
+                        }
+                        rowsByTab[firstTab.id] = contentOnly
+                        loadedTabs.insert(firstTab.id)
+                        pageByTab[firstTab.id] = 1
+                        hasMoreByTab[firstTab.id] = true
+                        let targetID = (preferredSavedID.flatMap { saved in
+                            resolvedTabs.contains(where: { $0.id == saved }) ? saved : nil
+                        }) ?? (resolvedTabs.contains(where: { $0.id == selectedTabID }) ? selectedTabID : firstTab.id)
+                        selectedTabID = targetID
+                        scrolledTabID = targetID
+                        appState.pageTabSelections["page-\(link)"] = targetID
+                        didResolveInitialLayout = true
+                        if targetID != firstTab.id, let targetTab = resolvedTabs.first(where: { $0.id == targetID }) {
+                            await loadSubTab(tabID: targetTab.id, url: targetTab.url, force: false)
+                        }
+                    } else {
+                        let originTab = HomeSection(
+                            id: "origin-\(link)",
+                            title: title.isEmpty ? "默认" : title,
+                            subtitle: "",
+                            url: link,
+                            style: ""
+                        )
+                        resolvedTabs.insert(originTab, at: 0)
+                        subTabs = resolvedTabs
+                        if !initialSortResult.options.isEmpty {
+                            sortOptionsByTab[originTab.id] = initialSortResult.options
+                            if selectedSortIDByTab[originTab.id] == nil,
+                               !initialSortResult.selectedTitle.isEmpty,
+                               let matched = initialSortResult.options.first(where: { $0.title == initialSortResult.selectedTitle }) {
+                                selectedSortIDByTab[originTab.id] = matched.id
+                            }
+                        }
+                        rowsByTab[originTab.id] = contentOnly
+                        loadedTabs.insert(originTab.id)
+                        pageByTab[originTab.id] = 1
+                        hasMoreByTab[originTab.id] = true
+                        let targetID = (preferredSavedID.flatMap { saved in
+                            resolvedTabs.contains(where: { $0.id == saved }) ? saved : nil
+                        }) ?? (resolvedTabs.contains(where: { $0.id == selectedTabID }) ? selectedTabID : originTab.id)
+                        selectedTabID = targetID
+                        scrolledTabID = targetID
+                        appState.pageTabSelections["page-\(link)"] = targetID
+                        didResolveInitialLayout = true
+                        if targetID != originTab.id, let targetTab = resolvedTabs.first(where: { $0.id == targetID }) {
+                            await loadSubTab(tabID: targetTab.id, url: targetTab.url, force: false)
+                        }
+                    }
+                } else {
+                    subTabs = resolvedTabs
+                    let targetTab = preferredSavedID.flatMap { saved in
+                        resolvedTabs.first(where: { $0.id == saved })
+                    } ?? resolvedTabs.first(where: { $0.id == selectedTabID }) ?? resolvedTabs.first
+                    if let targetTab {
+                        selectedTabID = targetTab.id
+                        scrolledTabID = targetTab.id
+                        appState.pageTabSelections["page-\(link)"] = targetTab.id
+                        didResolveInitialLayout = true
+                        await loadSubTab(tabID: targetTab.id, url: targetTab.url, force: false)
+                    }
+                }
+            } else {
+                subTabs = []
+                selectedTabID = link
+                let cleaned = applySortExtraction(initial, for: link)
+                rowsByTab[link] = cleaned
+                pageByTab[link] = 1
+                hasMoreByTab[link] = !cleaned.isEmpty
+            }
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadSubTab(tabID: String, url: String, force: Bool) async {
+        if !force && (loadedTabs.contains(tabID) || loadingTabs.contains(tabID)) { return }
+        loadingTabs.insert(tabID)
+        defer {
+            loadingTabs.remove(tabID)
+        }
+        pageByTab[tabID] = 1
+        let chosenSort = selectedSortOption(for: tabID)
+        let effectiveURL = (chosenSort?.url.isEmpty == false) ? chosenSort!.url : url
+        do {
+            let fetched: [HomeFeedRow]
+            if effectiveURL == "/main/headline" {
+                fetched = try await API.headlineFeed(page: 1)
+            } else {
+                fetched = try await API.linkFeed(link: effectiveURL, page: 1)
+            }
+            let filtered = applySortExtraction(fetched, for: tabID)
+            rowsByTab[tabID] = filtered
+            hasMoreByTab[tabID] = !filtered.isEmpty
+            loadedTabs.insert(tabID)
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMore(tabID: String, url: String) async {
+        guard hasMoreByTab[tabID] != false,
+              !loadingTabs.contains(tabID),
+              !loadingMoreTabs.contains(tabID) else { return }
+        loadingMoreTabs.insert(tabID)
+        defer { loadingMoreTabs.remove(tabID) }
+        let next = (pageByTab[tabID] ?? 1) + 1
+        let chosenSort = selectedSortOption(for: tabID)
+        let effectiveURL = (chosenSort?.url.isEmpty == false) ? chosenSort!.url : url
+        let fetched: [HomeFeedRow]?
+        if effectiveURL == "/main/headline" {
+            fetched = try? await API.headlineFeed(page: next)
+        } else {
+            fetched = try? await API.linkFeed(link: effectiveURL, page: next)
+        }
+        if let fetched {
+            let filtered = filterNonTabRows(SortBarExtractor.extract(from: fetched).filteredRows)
+            let current = rowsByTab[tabID] ?? []
+            var seen = Set(current.map(\.id))
+            let unique = filtered.filter { seen.insert($0.id).inserted }
+            rowsByTab[tabID] = current + unique
+            hasMoreByTab[tabID] = !unique.isEmpty
+            if unique.isEmpty {
+                appState.showToast("没有更多内容了")
+            } else {
+                pageByTab[tabID] = next
+            }
+        }
+    }
+
+    private func normalizedComparisonKey(_ raw: String) -> String {
+        API.pageTarget(from: raw).trimmingCharacters(in: CharacterSet(charactersIn: "/# "))
+    }
+
+    private func extractSubTabs(from items: [HomeFeedRow]) -> [HomeSection] {
+        var collected: [HomeSection] = []
+        var seenKeys = Set<String>()
+        func appendSections(_ sections: [HomeSection]) {
+            for sec in sections {
+                let cleanTitle = sec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanTitle.isEmpty else { continue }
+                let key = "\(cleanTitle)|\(normalizedComparisonKey(sec.url))"
+                if seenKeys.insert(key).inserted {
+                    collected.append(sec)
+                }
+            }
+        }
+        for item in items {
+            switch item {
+            case let .linkBar(id, sections):
+                if !id.hasPrefix("sortbar-"), !sections.isEmpty { appendSections(sections) }
+            case let .columnTabs(_, sections):
+                if !sections.isEmpty { appendSections(sections) }
+            case let .linkList(_, sections):
+                if !sections.isEmpty { appendSections(sections) }
+            default:
+                continue
+            }
+        }
+        return collected
+    }
+
+    private func filterNonTabRows(_ items: [HomeFeedRow]) -> [HomeFeedRow] {
+        items.filter { row in
+            switch row {
+            case .linkBar, .columnTabs, .linkList: return false
+            default: return true
+            }
+        }
+    }
+}
+
+public struct CoolPicView: View {
+    public let initialTag: String
+
+    @Environment(AppState.self) private var appState
+    @State private var sortType = "recommend"
+    @State private var scrolledSort: String? = "recommend"
+    @State private var rowsBySort: [String: [HomeFeedRow]] = [:]
+    @State private var loadedSorts: Set<String> = []
+    @State private var loadingSorts: Set<String> = []
+    @State private var loadingMoreSorts: Set<String> = []
+    @State private var errorBySort: [String: String] = [:]
+    @State private var pageBySort: [String: Int] = [:]
+    @State private var hasMoreBySort: [String: Bool] = [:]
+    @State private var hasInitialized = false
+
+    private let sortOptions: [ChoiceChip] = [
+        ChoiceChip(id: "recommend", title: "推荐"),
+        ChoiceChip(id: "new", title: "最新"),
+        ChoiceChip(id: "hot", title: "最热")
+    ]
+
+    public init(initialTag: String = "全部") { self.initialTag = initialTag }
+
+    private var selectedChoice: ChoiceChip {
+        sortOptions.first { $0.id == sortType } ?? sortOptions[0]
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 0) {
+                    ForEach(sortOptions) { option in
+                        coolPicPage(sort: option.id)
+                            .containerRelativeFrame(.horizontal)
+                            .frame(maxHeight: .infinity)
+                            .id(option.id)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $scrolledSort)
+            .scrollClipDisabled()
+            .c001PageBackground()
+            .safeAreaBar(edge: .top, spacing: 0) {
+                FloatingTabStrip(
+                    items: sortOptions,
+                    selection: selectedChoice,
+                    titleProvider: \.title,
+                    onSelect: { option in
+                        sortType = option.id
+                    },
+                    onReselect: { option in
+                        withAnimation(.snappy) {
+                            proxy.scrollTo("coolpic-top-\(option.id)", anchor: .top)
+                        }
+                    }
+                )
+            }
+            .navigationTitle("酷图")
+            .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: scrolledSort) { _, newValue in
+                if let newValue, newValue != sortType {
+                    sortType = newValue
+                }
+            }
+            .onChange(of: sortType) { _, newValue in
+                appState.pageTabSelections["coolpic-\(initialTag)"] = newValue
+                if scrolledSort != newValue {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        scrolledSort = newValue
+                    }
+                }
+                Task { await reload(sort: newValue, force: false) }
+            }
+            .task(id: initialTag) {
+                if let saved = appState.pageTabSelections["coolpic-\(initialTag)"],
+                   sortOptions.contains(where: { $0.id == saved }),
+                   saved != sortType {
+                    sortType = saved
+                    scrolledSort = saved
+                }
+                guard !hasInitialized || loadedSorts.isEmpty else { return }
+                hasInitialized = true
+                await reload(sort: sortType, force: !loadedSorts.contains(sortType))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func coolPicPage(sort: String) -> some View {
+        let rows = rowsBySort[sort] ?? []
+        let hasLoaded = loadedSorts.contains(sort)
+        let isLoadingSort = loadingSorts.contains(sort)
+
+        if isLoadingSort && rows.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let error = errorBySort[sort], rows.isEmpty {
+            ContentUnavailableView {
+                Label("加载失败", systemImage: "wifi.exclamationmark")
+            } description: {
+                Text(error)
+            } actions: {
+                Button("重试") {
+                    Task { await reload(sort: sort, force: true) }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !hasLoaded && rows.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if rows.isEmpty {
+            ContentUnavailableView("暂无酷图内容", systemImage: "photo.on.rectangle.angled")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("coolpic-top-\(sort)")
+                    LazyVStack(spacing: 10) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 { Task { await loadMore(sort: sort) } }
+                                }
+                        }
+                    }
+                    .padding(.bottom, 16)
+                }
+            }
+            .refreshable {
+                await reload(sort: sort, force: true)
+            }
+        }
+    }
+
+    private func reload(sort: String, force: Bool) async {
+        if !force && loadedSorts.contains(sort) { return }
+        loadingSorts.insert(sort)
+        errorBySort[sort] = nil
+        defer {
+            loadingSorts.remove(sort)
+        }
+        pageBySort[sort] = 1
+        do {
+            if initialTag == "全部" && sort == "recommend" {
+                let pageRows = try await API.pageFeed(pageName: "V11_FIND_COOLPIC", page: 1)
+                if !pageRows.isEmpty {
+                    rowsBySort[sort] = pageRows
+                    hasMoreBySort[sort] = true
+                    loadedSorts.insert(sort)
+                    return
+                }
+            }
+            let fetched = try await API.coolPic(tag: initialTag, type: sort, page: 1)
+            rowsBySort[sort] = fetched
+            hasMoreBySort[sort] = !fetched.isEmpty
+            loadedSorts.insert(sort)
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorBySort[sort] = error.localizedDescription
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMore(sort: String) async {
+        guard hasMoreBySort[sort] != false,
+              !loadingSorts.contains(sort),
+              !loadingMoreSorts.contains(sort) else { return }
+        loadingMoreSorts.insert(sort)
+        defer { loadingMoreSorts.remove(sort) }
+        let next = (pageBySort[sort] ?? 1) + 1
+        let fetched: [HomeFeedRow]?
+        if initialTag == "全部" && sort == "recommend" {
+            fetched = try? await API.pageFeed(pageName: "V11_FIND_COOLPIC", page: next)
+        } else {
+            fetched = try? await API.coolPic(tag: initialTag, type: sort, page: next)
+        }
+        if let fetched {
+            let current = rowsBySort[sort] ?? []
+            var seen = Set(current.map(\.id))
+            let unique = fetched.filter { seen.insert($0.id).inserted }
+            rowsBySort[sort] = current + unique
+            hasMoreBySort[sort] = !unique.isEmpty
+            if !unique.isEmpty { pageBySort[sort] = next }
+        }
+    }
+}
+
+public struct InAppWebView: View {
+    public let url: URL
+    @Environment(AppState.self) private var appState
+
+    public init(url: URL) { self.url = url }
+
+    public var body: some View {
+        WebViewRepresentable(url: url, userAgent: appState.settings.protocolParameters.userAgent)
+            .navigationTitle(url.host ?? "网页")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ShareLink(item: url)
+                }
+            }
+    }
+}
+
+private struct WebViewRepresentable: UIViewRepresentable {
+    let url: URL
+    let userAgent: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let web = WKWebView()
+        if !userAgent.isEmpty {
+            web.customUserAgent = userAgent
+        }
+        web.load(URLRequest(url: url))
+        return web
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+// MARK: - Multi-SKU Product Compare Sheet
+
+public struct ProductCompareSheet: View {
+    public let productTitle: String
+    public let variants: [ProductConfigVariant]
+    @State private var sectionsByID: [String: [ProductSpecSection]]
+    @State private var selectedIDs: [String]
+    @State private var highlightDifferencesOnly = false
+    @State private var isLoadingAll = false
+    @Environment(\.dismiss) private var dismiss
+
+    public init(
+        productTitle: String,
+        variants: [ProductConfigVariant],
+        preloadedSectionsByID: [String: [ProductSpecSection]] = [:]
+    ) {
+        self.productTitle = productTitle
+        self.variants = variants
+        self._sectionsByID = State(initialValue: preloadedSectionsByID)
+        self._selectedIDs = State(initialValue: Array(variants.prefix(3).map(\.id)))
+    }
+
+    private var comparedVariants: [ProductConfigVariant] {
+        variants.filter { selectedIDs.contains($0.id) }
+    }
+
+    private struct CompareRow: Identifiable {
+        let id: String
+        let sectionTitle: String
+        let label: String
+        let values: [String: String]
+        let isDifferent: Bool
+    }
+
+    private var compareRows: [CompareRow] {
+        let active = comparedVariants
+        guard !active.isEmpty else { return [] }
+        var rows: [CompareRow] = []
+
+        func appendRow(section: String, label: String, provider: (ProductConfigVariant) -> String) {
+            var map: [String: String] = [:]
+            var distinct = Set<String>()
+            for v in active {
+                let val = provider(v).trimmingCharacters(in: .whitespacesAndNewlines)
+                let shown = val.isEmpty ? "-" : val
+                map[v.id] = shown
+                if shown != "-" { distinct.insert(shown) }
+            }
+            let isDiff = distinct.count > 1
+            if highlightDifferencesOnly && !isDiff { return }
+            rows.append(CompareRow(
+                id: "\(section)-\(label)",
+                sectionTitle: section,
+                label: label,
+                values: map,
+                isDifferent: isDiff
+            ))
+        }
+
+        appendRow(section: "概览", label: "参考价格") { $0.priceText }
+        appendRow(section: "概览", label: "发布时间") { $0.releaseTime }
+        appendRow(section: "概览", label: "配置要点") { $0.keywords }
+
+        var sectionOrder: [String] = []
+        var labelsBySection: [String: [String]] = [:]
+
+        for v in active {
+            if let detailed = sectionsByID[v.id], !detailed.isEmpty {
+                for sec in detailed {
+                    if !sectionOrder.contains(sec.title) {
+                        sectionOrder.append(sec.title)
+                    }
+                    var list = labelsBySection[sec.title] ?? []
+                    for item in sec.items where !list.contains(item.label) {
+                        list.append(item.label)
+                    }
+                    labelsBySection[sec.title] = list
+                }
+            } else {
+                let fallbackSec = "核心规格"
+                if !sectionOrder.contains(fallbackSec) {
+                    sectionOrder.append(fallbackSec)
+                }
+                var list = labelsBySection[fallbackSec] ?? []
+                for item in v.specs where !list.contains(item.label) {
+                    list.append(item.label)
+                }
+                labelsBySection[fallbackSec] = list
+            }
+        }
+
+        for secTitle in sectionOrder {
+            for label in labelsBySection[secTitle] ?? [] {
+                appendRow(section: secTitle, label: label) { variant in
+                    if let detailed = sectionsByID[variant.id],
+                       let sec = detailed.first(where: { $0.title == secTitle }),
+                       let entry = sec.items.first(where: { $0.label == label }) {
+                        return entry.value
+                    }
+                    if let direct = variant.specs.first(where: { $0.label == label }) {
+                        return direct.value
+                    }
+                    return "-"
+                }
+            }
+        }
+
+        return rows
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(variants) { variant in
+                                let isSelected = selectedIDs.contains(variant.id)
+                                Button {
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        if isSelected {
+                                            if selectedIDs.count > 1 {
+                                                selectedIDs.removeAll { $0 == variant.id }
+                                            }
+                                        } else {
+                                            selectedIDs.append(variant.id)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption)
+                                        Text(variant.title)
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemGroupedBackground),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+
+                    HStack {
+                        Text("已选 \(comparedVariants.count) 个版本对比")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Toggle("仅看差异项", isOn: $highlightDifferencesOnly.animation(.snappy))
+                            .font(.caption.weight(.medium))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 14)
+                }
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemGroupedBackground))
+
+                if isLoadingAll && compareRows.isEmpty {
+                    ProgressView("正在加载各版本完整规格…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                            Section {
+                                ForEach(compareRows) { row in
+                                    HStack(alignment: .top, spacing: 0) {
+                                        Text(row.label)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 96, alignment: .leading)
+                                            .padding(10)
+
+                                        ForEach(comparedVariants) { variant in
+                                            let val = row.values[variant.id] ?? "-"
+                                            Text(val)
+                                                .font(.caption)
+                                                .foregroundStyle(row.isDifferent ? Color.primary : Color.secondary)
+                                                .fontWeight(row.isDifferent ? .semibold : .regular)
+                                                .frame(width: 148, alignment: .leading)
+                                                .padding(10)
+                                        }
+                                    }
+                                    .background(row.isDifferent ? Color.accentColor.opacity(0.07) : Color.clear)
+                                    .overlay(alignment: .bottom) {
+                                        Divider().opacity(0.35)
+                                    }
+                                }
+                            } header: {
+                                HStack(spacing: 0) {
+                                    Text("参数项")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 96, alignment: .leading)
+                                        .padding(10)
+
+                                    ForEach(comparedVariants) { variant in
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(variant.title)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(Color.accentColor)
+                                                .lineLimit(1)
+                                            if !variant.priceText.isEmpty {
+                                                Text(variant.priceText)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .frame(width: 148, alignment: .leading)
+                                        .padding(10)
+                                    }
+                                }
+                                .background(.ultraThinMaterial)
+                            }
+                        }
+                    }
+                }
+            }
+            .c001PageBackground()
+            .navigationTitle("\(productTitle) 参数对比")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                isLoadingAll = true
+                for v in variants where !v.id.isEmpty && !v.id.hasPrefix("cfg-") && sectionsByID[v.id] == nil {
+                    let loaded = await API.productConfigInfo(configID: v.id)
+                    if !loaded.isEmpty {
+                        sectionsByID[v.id] = loaded
+                    }
+                }
+                isLoadingAll = false
+            }
+        }
+    }
+}
+
+// MARK: - Card-Style Partition & Discovery Hub (分区与发现广场)
+
+public struct PartitionItem: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let systemImage: String
+    public let tint: Color
+    public let action: PartitionAction
+
+    public enum PartitionAction: Hashable, Sendable {
+        case route(AppRoute)
+        case rawLink(String, String)
+    }
+}
+
+public struct PartitionGroup: Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let icon: String
+    public let items: [PartitionItem]
+}
+
+public struct PartitionHubView: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.zoomNamespace) private var zoomNamespace
+    @State private var transitionSeed = UUID().uuidString
+    @State private var searchText = ""
+
+    private struct HubModeOption: Identifiable, Hashable {
+        let id: Int
+        let title: String
+    }
+
+    private let modeOptions: [HubModeOption] = [
+        HubModeOption(id: 0, title: "分区卡片"),
+        HubModeOption(id: 1, title: "发现频道")
+    ]
+
+    @State private var selectedMode: HubModeOption = HubModeOption(id: 0, title: "分区卡片")
+    @State private var discoverChannels: [HomeSection] = []
+    @State private var selectedChannelID: String = ""
+    @State private var scrolledChannelID: String?
+    @State private var rowsByChannel: [String: [HomeFeedRow]] = [:]
+    @State private var loadingChannels: Set<String> = []
+    @State private var loadingMoreChannels: Set<String> = []
+    @State private var loadedChannels: Set<String> = []
+    @State private var pageByChannel: [String: Int] = [:]
+    @State private var hasMoreByChannel: [String: Bool] = [:]
+    @State private var recentChannelOrder: [String] = []
+    @State private var myServerCards: [HomeFeedRow] = []
+
+    public init() {}
+
+    public static let featuredShortcuts: [PartitionItem] = [
+        PartitionItem(id: "feat-digital", title: "数码分类库", subtitle: "品牌与机型大全", systemImage: "cpu.fill", tint: .blue, action: .route(.productCategoryBrowser())),
+        PartitionItem(id: "feat-ershou", title: "好物推荐", subtitle: "精选好物与闲置优选", systemImage: "tag.fill", tint: .orange, action: .rawLink("#/page?url=V11_FIND_GOOD_GOODS_HOME&title=好物推荐", "好物推荐")),
+        PartitionItem(id: "feat-review", title: "评测专区", subtitle: "深度首发数码测评", systemImage: "checkmark.seal.fill", tint: .teal, action: .rawLink("#/board/数码测评", "评测专区")),
+        PartitionItem(id: "feat-goods", title: "好物", subtitle: "酷友真实投票排行", systemImage: "crown.fill", tint: .pink, action: .rawLink("#/page?url=V11_FIND_GOODS&title=好物", "好物")),
+        PartitionItem(id: "feat-coolpic", title: "酷图精选", subtitle: "高清壁纸与摄影", systemImage: "photo.on.rectangle.angled", tint: .purple, action: .route(.coolpic(tag: "全部"))),
+        PartitionItem(id: "feat-apps", title: "应用中心", subtitle: "精品应用与排行", systemImage: "square.stack.3d.up.fill", tint: .green, action: .rawLink("/v6/apk/index?apkType=1", "应用中心")),
+        PartitionItem(id: "feat-games", title: "游戏中心", subtitle: "热门手游与新游", systemImage: "gamecontroller.fill", tint: .indigo, action: .rawLink("/v6/apk/index?apkType=2", "游戏中心")),
+        PartitionItem(id: "feat-topics", title: "话题广场", subtitle: "全站兴趣圈子", systemImage: "number.circle.fill", tint: .cyan, action: .rawLink("#/page?url=V11_VERTICAL_TOPIC&title=话题广场", "话题广场"))
+    ]
+
+    public static let partitionGroups: [PartitionGroup] = [
+        PartitionGroup(
+            id: "grp-digital",
+            title: "数码与装备专区",
+            icon: "iphone.gen3",
+            items: [
+                PartitionItem(id: "dig-lib", title: "品牌机型分类库", subtitle: "按品牌查看全部手机/平板/电脑/外设", systemImage: "square.grid.3x2.fill", tint: .blue, action: .route(.productCategoryBrowser())),
+                PartitionItem(id: "dig-home", title: "数码综合广场", subtitle: "热门新机热议与机主真实到手价", systemImage: "cpu", tint: .cyan, action: .rawLink("#/page?url=V10_DIGITAL_HOME&title=数码", "数码广场")),
+                PartitionItem(id: "dig-review", title: "数码评测专栏", subtitle: "硬核开箱、长测体验与横评", systemImage: "checkmark.seal.fill", tint: .teal, action: .rawLink("#/board/数码测评", "数码评测专栏")),
+                PartitionItem(id: "dig-ershou", title: "好物推荐", subtitle: "官方严选与热门好物合集", systemImage: "tag.fill", tint: .orange, action: .rawLink("#/page?url=V11_FIND_GOOD_GOODS_HOME&title=好物推荐", "好物推荐"))
+            ]
+        ),
+        PartitionGroup(
+            id: "grp-community",
+            title: "内容与社区生态",
+            icon: "sparkles.rectangle.stack.fill",
+            items: [
+                PartitionItem(id: "com-headline", title: "头条快讯", subtitle: "每日科技数码精选资讯", systemImage: "newspaper.fill", tint: .red, action: .rawLink("/main/headline", "头条快讯")),
+                PartitionItem(id: "com-rank", title: "酷安热榜", subtitle: "实时全站高能讨论风向标", systemImage: "flame.fill", tint: .orange, action: .rawLink("#/page?url=V9_HOME_TAB_RANKING&title=热榜", "酷安热榜")),
+                PartitionItem(id: "com-dyh", title: "看看号专栏", subtitle: "深度图文专栏与媒体订阅", systemImage: "doc.richtext.fill", tint: .blue, action: .rawLink("/user/dyhSubscribe", "看看号")),
+                PartitionItem(id: "com-qa", title: "问答社区", subtitle: "购机求助与疑难解答互助", systemImage: "questionmark.bubble.fill", tint: .green, action: .rawLink("#/page?url=V9_HOME_TAB_WENDA&title=问答", "问答社区")),
+                PartitionItem(id: "com-coolpic", title: "酷图壁纸", subtitle: "桌面美学、锁屏壁纸与摄影作品", systemImage: "camera.aperture", tint: .purple, action: .route(.coolpic(tag: "全部"))),
+                PartitionItem(id: "com-topic", title: "话题分类广场", subtitle: "全部兴趣话题与讨论小组", systemImage: "number.square.fill", tint: .indigo, action: .rawLink("#/page?url=V11_VERTICAL_TOPIC&title=话题", "话题广场"))
+            ]
+        ),
+        PartitionGroup(
+            id: "grp-goods",
+            title: "福利、活动与好物",
+            icon: "gift.fill",
+            items: [
+                PartitionItem(id: "act-goods", title: "好物", subtitle: "TOP 排行榜与真实买点推荐", systemImage: "bag.fill", tint: .pink, action: .rawLink("#/page?url=V11_FIND_GOODS&title=好物", "好物")),
+                PartitionItem(id: "act-events", title: "酷友圈活动", subtitle: "众测体验、征文打卡与有奖话题", systemImage: "flag.2.crossed.fill", tint: .orange, action: .rawLink("/v6/event/list", "酷友圈活动")),
+                PartitionItem(id: "act-apps", title: "应用推荐", subtitle: "Android / iOS 优质软件合集", systemImage: "app.badge.checkmark.fill", tint: .green, action: .rawLink("/v6/apk/index?apkType=1", "应用中心")),
+                PartitionItem(id: "act-albums", title: "应用集", subtitle: "酷友精选应用合集与专题推荐", systemImage: "square.stack.3d.down.right.fill", tint: .mint, action: .rawLink("/v6/album/list", "应用集")),
+                PartitionItem(id: "act-games", title: "游戏发现", subtitle: "高分独立游戏与热门新游榜", systemImage: "gamecontroller.fill", tint: .indigo, action: .rawLink("/v6/apk/index?apkType=2", "游戏中心"))
+            ]
+        ),
+        PartitionGroup(
+            id: "grp-tools",
+            title: "个人中心与实用管理",
+            icon: "slider.horizontal.3",
+            items: [
+                PartitionItem(id: "tool-history", title: "浏览历史", subtitle: "本机与云端跨设备足迹", systemImage: "clock.arrow.circlepath", tint: .blue, action: .route(.history())),
+                PartitionItem(id: "tool-fav", title: "收藏夹管理", subtitle: "本地与云端双同步收藏夹", systemImage: "star.fill", tint: .yellow, action: .route(.favorites())),
+                PartitionItem(id: "tool-localfollow", title: "本机与悄悄关注", subtitle: "不公开的本机私密关注列表", systemImage: "eye.slash.fill", tint: .purple, action: .route(.localFollowList())),
+                PartitionItem(id: "tool-filter", title: "内容与关键词过滤", subtitle: "屏蔽引战词、推广帖与黑名单", systemImage: "line.3.horizontal.decrease.circle.fill", tint: .teal, action: .route(.contentFilterSettings()))
+            ]
+        )
+    ]
+
+    private var filteredGroups: [PartitionGroup] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !keyword.isEmpty else { return Self.partitionGroups }
+        return Self.partitionGroups.compactMap { group in
+            let matched = group.items.filter {
+                $0.title.lowercased().contains(keyword) || $0.subtitle.lowercased().contains(keyword)
+            }
+            return matched.isEmpty ? nil : PartitionGroup(id: group.id, title: group.title, icon: group.icon, items: matched)
+        }
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if selectedMode.id == 0 {
+                    partitionCardsBody
+                } else {
+                    discoverChannelsBody(proxy: proxy)
+                }
+            }
+            .c001PageBackground()
+            .safeAreaBar(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    FloatingTabStrip(
+                        items: modeOptions,
+                        selection: selectedMode,
+                        titleProvider: \.title,
+                        onSelect: { opt in
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            withAnimation(.snappy(duration: 0.22)) {
+                                selectedMode = opt
+                            }
+                        },
+                        onReselect: { opt in
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            withAnimation(.snappy) {
+                                if opt.id == 0 {
+                                    proxy.scrollTo("part-cards-top", anchor: .top)
+                                } else {
+                                    proxy.scrollTo("disc-top-\(activeDiscoverChannel.id)", anchor: .top)
+                                }
+                            }
+                        }
+                    )
+
+                    if selectedMode.id == 1 && !discoverChannels.isEmpty {
+                        FloatingTabStrip(
+                            items: discoverChannels,
+                            selection: activeDiscoverChannel,
+                            titleProvider: \.title,
+                            onSelect: { ch in
+                                selectedChannelID = ch.id
+                            },
+                            onReselect: { ch in
+                                withAnimation(.snappy) {
+                                    proxy.scrollTo("disc-top-\(ch.id)", anchor: .top)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            .navigationTitle("分区与发现")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "搜索分区、板块、榜单或功能"
+            )
+            .onChange(of: searchText) { _, newValue in
+                if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && selectedMode.id != 0 {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        selectedMode = modeOptions[0]
+                    }
+                }
+            }
+            .task {
+                if discoverChannels.isEmpty {
+                    let loaded = (try? await API.discoverChannels()) ?? []
+                    if !loaded.isEmpty {
+                        discoverChannels = loaded
+                    } else {
+                        discoverChannels = [
+                            HomeSection(id: "d-ershou", title: "二手", subtitle: "", url: "#/page?url=V11_FIND_GOOD_GOODS_HOME&title=二手", style: ""),
+                            HomeSection(id: "d-goods", title: "好物", subtitle: "", url: "#/page?url=V11_FIND_GOODS&title=好物", style: ""),
+                            HomeSection(id: "d-review", title: "评测", subtitle: "", url: "#/board/数码测评", style: ""),
+                            HomeSection(id: "d-digital", title: "数码", subtitle: "", url: "#/page?url=V10_DIGITAL_HOME&title=数码", style: ""),
+                            HomeSection(id: "d-dyh", title: "看看号", subtitle: "", url: "/user/dyhSubscribe", style: "")
+                        ]
+                    }
+                    if selectedChannelID.isEmpty, let first = discoverChannels.first?.id {
+                        selectedChannelID = first
+                        scrolledChannelID = first
+                    }
+                }
+                if myServerCards.isEmpty {
+                    myServerCards = (try? await API.myProfileCards()) ?? []
+                }
+            }
+        }
+    }
+
+    private var partitionCardsBody: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: 0).id("part-cards-top")
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "flame.fill")
+                                    .foregroundStyle(.orange)
+                                Text("常用与核心专区")
+                                    .font(.headline)
+                            }
+                            .padding(.horizontal, 4)
+
+                            let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
+                            LazyVGrid(columns: cols, spacing: 14) {
+                                ForEach(Self.featuredShortcuts) { item in
+                                    let sourceID = "part-feat-\(transitionSeed)-\(item.id)"
+                                    Button {
+                                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                        trigger(item, sourceID: sourceID)
+                                    } label: {
+                                        VStack(spacing: 7) {
+                                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                                .fill(item.tint.opacity(0.15))
+                                                .frame(width: 50, height: 50)
+                                                .overlay {
+                                                    Image(systemName: item.systemImage)
+                                                        .font(.title3.weight(.semibold))
+                                                        .foregroundStyle(item.tint)
+                                                }
+                                            Text(item.title)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                        .applyZoomSource(id: sourceID, in: zoomNamespace, cornerRadius: 15)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .c001CardStyle(cornerRadius: 22)
+                        .padding(.horizontal, 12)
+                    }
+
+                    ForEach(filteredGroups) { group in
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 7) {
+                                Image(systemName: group.icon)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text(group.title)
+                                    .font(.headline)
+                            }
+                            .padding(.horizontal, 16)
+
+                            let twoCols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+                            LazyVGrid(columns: twoCols, spacing: 10) {
+                                ForEach(group.items) { item in
+                                    let sourceID = "part-card-\(transitionSeed)-\(item.id)"
+                                    Button {
+                                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                        trigger(item, sourceID: sourceID)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(item.tint.opacity(0.15))
+                                                .frame(width: 40, height: 40)
+                                                .overlay {
+                                                    Image(systemName: item.systemImage)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(item.tint)
+                                                }
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(item.subtitle)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+                                        .c001CardStyle(cornerRadius: 18)
+                                        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                        .applyZoomSource(id: sourceID, in: zoomNamespace, cornerRadius: 18)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                        }
+                    }
+
+                    if !myServerCards.isEmpty && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "rectangle.stack.person.crop.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text("云端发现卡片")
+                                    .font(.headline)
+                            }
+                            .padding(.horizontal, 16)
+
+                            ForEach(myServerCards) { row in
+                                HomeRowRenderer(row: row)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 10)
+                .padding(.bottom, 16)
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
+            )
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .scrollEdgeEffectStyle(.soft, for: .top)
+    }
+
+    private var activeDiscoverChannel: HomeSection {
+        discoverChannels.first { $0.id == selectedChannelID }
+            ?? discoverChannels.first
+            ?? HomeSection(id: "d-ershou", title: "二手", subtitle: "", url: "#/page?url=V11_FIND_GOOD_GOODS_HOME&title=二手", style: "")
+    }
+
+    private func discoverChannelsBody(proxy: ScrollViewProxy) -> some View {
+        let activeChIdx = discoverChannels.firstIndex(where: { $0.id == selectedChannelID }) ?? 0
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 0) {
+                ForEach(Array(discoverChannels.enumerated()), id: \.element.id) { idx, ch in
+                    Group {
+                        if abs(idx - activeChIdx) <= 1 {
+                            discoverChannelPage(for: ch)
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .containerRelativeFrame(.horizontal)
+                    .frame(maxHeight: .infinity)
+                    .id(ch.id)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.paging)
+        .scrollPosition(id: $scrolledChannelID)
+        .scrollClipDisabled()
+        .onChange(of: scrolledChannelID) { _, next in
+            if let next, next != selectedChannelID {
+                selectedChannelID = next
+            }
+        }
+        .onChange(of: selectedChannelID) { _, next in
+            if scrolledChannelID != next {
+                withAnimation(.snappy(duration: 0.24)) {
+                    scrolledChannelID = next
+                }
+            }
+        }
+        .task(id: selectedChannelID) {
+            if let ch = discoverChannels.first(where: { $0.id == selectedChannelID }) {
+                await loadChannel(ch, force: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func discoverChannelPage(for channel: HomeSection) -> some View {
+        let rows = rowsByChannel[channel.id] ?? []
+        let isLoading = loadingChannels.contains(channel.id)
+        let hasLoaded = loadedChannels.contains(channel.id)
+
+        if (!hasLoaded || isLoading) && rows.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if rows.isEmpty {
+            ContentUnavailableView("暂无该频道内容", systemImage: "sparkles")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("disc-top-\(channel.id)")
+                    LazyVStack(spacing: 10) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            HomeRowRenderer(row: row)
+                                .onAppear {
+                                    ImagePipeline.shared.preheatRows(rows, from: idx)
+                                    if idx >= rows.count - 8 {
+                                        Task { await loadMoreChannel(channel) }
+                                    }
+                                }
+                        }
+
+                        if loadingMoreChannels.contains(channel.id) {
+                            ProgressView()
+                                .padding(.vertical, 16)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.bottom, 16)
+                }
+            }
+            .refreshable {
+                await loadChannel(channel, force: true)
+            }
+            .scrollEdgeEffectStyle(.soft, for: .top)
+        }
+    }
+
+    private func sanitizeDiscoverRows(_ rawRows: [HomeFeedRow], channelID: String, page: Int) -> [HomeFeedRow] {
+        var result: [HomeFeedRow] = []
+        var seenIDs = Set<String>()
+        for (idx, row) in rawRows.enumerated() {
+            let normalizedRow: HomeFeedRow
+            switch row {
+            case let .sectionTitle(k, t, u, s):
+                if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                normalizedRow = .sectionTitle(key: "\(channelID)-p\(page)-\(idx)-\(k)", title: t, url: u, subtitle: s)
+            case let .icons(k, links):
+                let valid = links.filter { !$0.title.isEmpty || !$0.image.isEmpty }
+                if valid.isEmpty { continue }
+                normalizedRow = .icons("\(channelID)-p\(page)-\(idx)-\(k)", valid)
+            case let .sections(k, secs):
+                let valid = secs.filter { !$0.title.isEmpty || !$0.style.isEmpty }
+                if valid.isEmpty { continue }
+                normalizedRow = .sections("\(channelID)-p\(page)-\(idx)-\(k)", valid)
+            case let .banners(k, bans):
+                let valid = bans.filter { !$0.image.isEmpty }
+                if valid.isEmpty { continue }
+                normalizedRow = .banners("\(channelID)-p\(page)-\(idx)-\(k)", valid)
+            case let .linkBar(k, secs):
+                if k.hasPrefix("sortbar-") || secs.isEmpty { continue }
+                normalizedRow = .linkBar("\(channelID)-p\(page)-\(idx)-\(k)", secs)
+            case let .linkList(k, secs):
+                if secs.isEmpty { continue }
+                normalizedRow = .linkList("\(channelID)-p\(page)-\(idx)-\(k)", secs)
+            case .columnTabs:
+                continue
+            default:
+                normalizedRow = row
+            }
+            if seenIDs.insert(normalizedRow.id).inserted {
+                result.append(normalizedRow)
+            }
+        }
+        return result
+    }
+
+    private func touchChannel(_ id: String) {
+        recentChannelOrder.removeAll { $0 == id }
+        recentChannelOrder.append(id)
+        while recentChannelOrder.count > 5 {
+            let evicted = recentChannelOrder.removeFirst()
+            guard evicted != id, evicted != selectedChannelID else { continue }
+            rowsByChannel.removeValue(forKey: evicted)
+            loadedChannels.remove(evicted)
+            pageByChannel.removeValue(forKey: evicted)
+            hasMoreByChannel.removeValue(forKey: evicted)
+        }
+    }
+
+    private func loadChannel(_ channel: HomeSection, force: Bool) async {
+        touchChannel(channel.id)
+        if !force && (loadedChannels.contains(channel.id) || loadingChannels.contains(channel.id)) { return }
+        loadingChannels.insert(channel.id)
+        defer { loadingChannels.remove(channel.id) }
+        pageByChannel[channel.id] = 1
+        do {
+            let fetched = try await API.linkFeed(link: channel.url, page: 1)
+            let cleaned = sanitizeDiscoverRows(fetched, channelID: channel.id, page: 1)
+            rowsByChannel[channel.id] = cleaned
+            loadedChannels.insert(channel.id)
+            hasMoreByChannel[channel.id] = !cleaned.isEmpty
+        } catch {
+            _ = await appState.handleAPIError(error)
+        }
+    }
+
+    private func loadMoreChannel(_ channel: HomeSection) async {
+        guard hasMoreByChannel[channel.id] != false,
+              !loadingChannels.contains(channel.id),
+              !loadingMoreChannels.contains(channel.id) else { return }
+        loadingMoreChannels.insert(channel.id)
+        defer { loadingMoreChannels.remove(channel.id) }
+        let next = (pageByChannel[channel.id] ?? 1) + 1
+        if let fetched = try? await API.linkFeed(link: channel.url, page: next) {
+            let cleaned = sanitizeDiscoverRows(fetched, channelID: channel.id, page: next)
+            let current = rowsByChannel[channel.id] ?? []
+            var seen = Set(current.map(\.id))
+            let unique = cleaned.filter { seen.insert($0.id).inserted }
+            rowsByChannel[channel.id] = current + unique
+            hasMoreByChannel[channel.id] = !unique.isEmpty
+            if !unique.isEmpty { pageByChannel[channel.id] = next }
+        }
+    }
+
+    private func trigger(_ item: PartitionItem, sourceID: String) {
+        switch item.action {
+        case let .route(route):
+            appState.push(route.withTransitionID(sourceID))
+        case let .rawLink(link, title):
+            let resolvedURL = discoverChannels.first(where: {
+                let ct = $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !ct.isEmpty && (ct == item.title || ct == title)
+            })?.url ?? link
+            appState.openRawLink(resolvedURL.isEmpty ? link : resolvedURL, title: title, transitionID: sourceID)
+        }
+    }
+}
+
+// MARK: - Unified Card-Style Digital Brand & Category Directory Browser (数码品牌分类库)
+
+public struct ProductCategoryBrowserView: View {
+    @MainActor private static var cachedGroups: [ProductCategoryGroup] = []
+
+    public let initialCategory: String?
+
+    @Environment(AppState.self) private var appState
+    @Environment(\.zoomNamespace) private var zoomNamespace
+    @State private var transitionSeed = UUID().uuidString
+    @State private var groups: [ProductCategoryGroup]
+    @State private var selectedGroupID: String
+    @State private var scrolledGroupID: String?
+    @State private var searchText = ""
+    @State private var isLoading: Bool
+    @State private var didRedirectChild = false
+
+    public init(initialCategory: String? = nil) {
+        self.initialCategory = initialCategory
+        let cached = Self.cachedGroups
+        let initialGroup = Self.matchingGroup(in: cached, for: initialCategory) ?? cached.first
+        _groups = State(initialValue: cached)
+        _selectedGroupID = State(initialValue: initialGroup?.id ?? "")
+        _scrolledGroupID = State(initialValue: initialGroup?.id)
+        _isLoading = State(initialValue: cached.isEmpty)
+    }
+
+    public static func cachedChildItem(for target: String?) -> HomeIconLink? {
+        matchingChildItem(in: cachedGroups, for: target)
+    }
+
+    private static func matchingChildItem(in groups: [ProductCategoryGroup], for target: String?) -> HomeIconLink? {
+        guard let raw = target?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let clean = TopicItem.cleanTitle(raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+
+        // If target matches a top-level group title or ID, stay on the browser tab.
+        if groups.contains(where: {
+            let t = $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let gid = $0.id.lowercased()
+            return t == clean || gid == clean || gid.hasSuffix("-\(clean)") || gid.contains("-\(clean)-")
+        }) {
+            return nil
+        }
+
+        // Exact child item title or URL tag match
+        for grp in groups {
+            if let exact = grp.items.first(where: { item in
+                let itemTitle = TopicItem.cleanTitle(item.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if itemTitle == clean { return true }
+                let itemURL = item.url.removingPercentEncoding?.lowercased() ?? item.url.lowercased()
+                return itemURL.hasSuffix("/t/\(clean)") || itemURL.contains("title=\(clean)") || itemURL.contains("tag=\(clean)")
+            }) {
+                return exact
+            }
+        }
+
+        // Partial child item title match (only if not matching a top-level group)
+        if groups.contains(where: {
+            let t = $0.title.lowercased()
+            return t.contains(clean) || clean.contains(t)
+        }) {
+            return nil
+        }
+        for grp in groups {
+            if let partial = grp.items.first(where: { item in
+                let itemTitle = TopicItem.cleanTitle(item.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !itemTitle.isEmpty && (itemTitle.contains(clean) || clean.contains(itemTitle))
+            }) {
+                return partial
+            }
+        }
+        return nil
+    }
+
+    private static func matchingGroup(in groups: [ProductCategoryGroup], for target: String?) -> ProductCategoryGroup? {
+        guard let raw = target?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let clean = TopicItem.cleanTitle(raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+
+        // 1. Exact top-level group title match (e.g. "手机", "平板", "智能家居")
+        if let exactGroup = groups.first(where: {
+            $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == clean
+        }) {
+            return exactGroup
+        }
+
+        // 2. Top-level group ID match
+        if let byGroupID = groups.first(where: {
+            let gid = $0.id.lowercased()
+            return gid == clean || gid.hasSuffix("-\(clean)") || gid.contains("-\(clean)-")
+        }) {
+            return byGroupID
+        }
+
+        // 3. Exact child item title or URL tag match inside a group (e.g. "路由器" under "智能家居")
+        if let byExactChildItem = groups.first(where: { grp in
+            grp.items.contains { item in
+                let itemTitle = TopicItem.cleanTitle(item.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if itemTitle == clean { return true }
+                let itemURL = item.url.removingPercentEncoding?.lowercased() ?? item.url.lowercased()
+                return itemURL.hasSuffix("/t/\(clean)") || itemURL.contains("title=\(clean)") || itemURL.contains("tag=\(clean)")
+            }
+        }) {
+            return byExactChildItem
+        }
+
+        // 4. Partial top-level group title match
+        if let partialGroup = groups.first(where: {
+            let title = $0.title.lowercased()
+            return title.contains(clean) || clean.contains(title)
+        }) {
+            return partialGroup
+        }
+
+        // 5. Partial child item title match inside a group
+        return groups.first(where: { grp in
+            grp.items.contains { item in
+                let itemTitle = TopicItem.cleanTitle(item.title).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !itemTitle.isEmpty && (itemTitle.contains(clean) || clean.contains(itemTitle))
+            }
+        })
+    }
+
+    private var activeGroup: ProductCategoryGroup {
+        groups.first { $0.id == selectedGroupID }
+            ?? groups.first
+            ?? ProductCategoryGroup(id: "default", title: "数码", items: [])
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var searchMatchedGroups: [ProductCategoryGroup] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !keyword.isEmpty else { return groups }
+        return groups.compactMap { grp in
+            let matched = grp.items.filter {
+                $0.title.lowercased().contains(keyword) || $0.subtitle.lowercased().contains(keyword)
+            }
+            return matched.isEmpty ? nil : ProductCategoryGroup(id: grp.id, title: grp.title, logo: grp.logo, items: matched)
+        }
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if isLoading && groups.isEmpty {
+                    ScrollView {
+                        ProgressView("正在加载数码品牌分类库…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 120)
+                    }
+                    .scrollDismissesKeyboard(.immediately)
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                } else if groups.isEmpty {
+                    ScrollView {
+                        ContentUnavailableView("暂无数码分类数据", systemImage: "cpu")
+                            .padding(.top, 80)
+                    }
+                    .scrollDismissesKeyboard(.immediately)
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                } else if isSearching {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(searchMatchedGroups) { grp in
+                                Text("\(grp.title)（\(grp.items.count)）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 4)
+
+                                ForEach(grp.items) { item in
+                                    categoryCardRow(item)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 10)
+                        .padding(.bottom, 16)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(
+                            TapGesture().onEnded {
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            }
+                        )
+                    }
+                    .scrollDismissesKeyboard(.immediately)
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 0) {
+                            ForEach(groups) { grp in
+                                ScrollView {
+                                    VStack(spacing: 0) {
+                                        Color.clear.frame(height: 0).id("pcat-top-\(grp.id)")
+                                        LazyVStack(alignment: .leading, spacing: 10) {
+                                            Text("\(grp.title)（共 \(grp.items.count) 项）")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 16)
+                                                .padding(.top, 2)
+
+                                            ForEach(grp.items) { item in
+                                                categoryCardRow(item)
+                                            }
+                                        }
+                                        .padding(.vertical, 10)
+                                        .padding(.bottom, 16)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .simultaneousGesture(
+                                        TapGesture().onEnded {
+                                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                        }
+                                    )
+                                }
+                                .scrollDismissesKeyboard(.immediately)
+                                .scrollEdgeEffectStyle(.soft, for: .top)
+                                .containerRelativeFrame(.horizontal)
+                                .frame(maxHeight: .infinity)
+                                .id(grp.id)
+                            }
+                        }
+                        .scrollTargetLayout()
+                    }
+                    .scrollTargetBehavior(.paging)
+                    .scrollPosition(id: $scrolledGroupID)
+                    .scrollClipDisabled()
+                }
+            }
+            .c001PageBackground()
+            .safeAreaBar(edge: .top, spacing: 0) {
+                if !isSearching && !groups.isEmpty {
+                    FloatingTabStrip(
+                        items: groups,
+                        selection: activeGroup,
+                        titleProvider: \.title,
+                        onSelect: { grp in
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            selectedGroupID = grp.id
+                        },
+                        onReselect: { grp in
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            withAnimation(.snappy) {
+                                proxy.scrollTo("pcat-top-\(grp.id)", anchor: .top)
+                            }
+                        }
+                    )
+                }
+            }
+            .navigationTitle("数码品牌分类库")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "搜索品牌或数码品类"
+            )
+            .onChange(of: scrolledGroupID) { _, next in
+                if let next, next != selectedGroupID {
+                    selectedGroupID = next
+                }
+            }
+            .onChange(of: selectedGroupID) { _, next in
+                if scrolledGroupID != next {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        scrolledGroupID = next
+                    }
+                }
+            }
+            .task {
+                if groups.isEmpty && !Self.cachedGroups.isEmpty {
+                    groups = Self.cachedGroups
+                    if !didRedirectChild,
+                       let child = Self.matchingChildItem(in: Self.cachedGroups, for: initialCategory),
+                       !child.url.lowercased().contains("/product/categorylist") {
+                        didRedirectChild = true
+                        isLoading = false
+                        appState.replaceTopProductCategoryBrowser(with: child.url, title: child.title)
+                        return
+                    }
+                    if let target = Self.matchingGroup(in: Self.cachedGroups, for: initialCategory) ?? Self.cachedGroups.first {
+                        selectedGroupID = target.id
+                        scrolledGroupID = target.id
+                    }
+                    isLoading = false
+                    return
+                }
+                guard groups.isEmpty else {
+                    if let target = Self.matchingGroup(in: groups, for: initialCategory), selectedGroupID != target.id {
+                        selectedGroupID = target.id
+                        scrolledGroupID = target.id
+                    }
+                    return
+                }
+                isLoading = true
+                let loaded = (try? await API.productCategoryGroups()) ?? []
+                if !loaded.isEmpty {
+                    Self.cachedGroups = loaded
+                }
+                groups = loaded
+                if !didRedirectChild,
+                   let child = Self.matchingChildItem(in: loaded, for: initialCategory),
+                   !child.url.lowercased().contains("/product/categorylist") {
+                    didRedirectChild = true
+                    isLoading = false
+                    appState.replaceTopProductCategoryBrowser(with: child.url, title: child.title)
+                    return
+                }
+                if let target = Self.matchingGroup(in: loaded, for: initialCategory) ?? loaded.first {
+                    selectedGroupID = target.id
+                    scrolledGroupID = target.id
+                }
+                isLoading = false
+            }
+        }
+    }
+
+    private func categoryCardRow(_ item: HomeIconLink) -> some View {
+        let isWide = IconLinksScrollView.isWideIconURL(item.image)
+        let sourceID = "pcat-card-\(transitionSeed)-\(item.id)"
+        let subtitleText: String = {
+            let parts = [item.subtitle, item.hotText]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            var unique: [String] = []
+            for p in parts where !unique.contains(p) {
+                unique.append(p)
+            }
+            return unique.joined(separator: " · ")
+        }()
+
+        return Button {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            appState.openRawLink(item.url, title: item.title, transitionID: sourceID)
+        } label: {
+            HStack(spacing: 12) {
+                if !item.image.isEmpty {
+                    RemoteImageView(
+                        url: item.image,
+                        maxPixelSize: 160,
+                        contentMode: isWide ? .fit : .fill
+                    )
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .frame(width: 46, height: 46)
+                        .overlay {
+                            Image(systemName: "cpu")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(TopicItem.cleanTitle(item.title))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .c001CardStyle(cornerRadius: 20)
+            .padding(.horizontal, 12)
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .applyZoomSource(id: sourceID, in: zoomNamespace, cornerRadius: 20)
+        }
+        .buttonStyle(.plain)
+    }
+}
